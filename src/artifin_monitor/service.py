@@ -7,7 +7,15 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from artifin_monitor.alerts.feishu import FeishuNotifier, FeishuSendResult, build_feishu_card
+from artifin_monitor.alerts.feishu import (
+    FeishuNotifier,
+    FeishuSendResult,
+    build_feishu_card,
+    format_action_label,
+    format_market_label,
+    format_probe_label,
+    format_status_label,
+)
 from artifin_monitor.alerts.state_machine import AlertState, AlertStateMachine
 from artifin_monitor.clients.artifin import ArtifinClient
 from artifin_monitor.clients.reference import TencentRefClient
@@ -218,10 +226,14 @@ class MonitorService:
             self.store.upsert_alert_state(decision.next_state, is_demo=run.is_demo)
             return
 
+        market_cn = format_market_label(run.market, short=True)
+        probe_cn = format_probe_label(run.probe_type)
+        status_cn = format_status_label(run.status)
+
         if decision.severity == AlertSeverity.RECOVERY:
-            title = f"{market_label} {run.probe_type.value} recovered"
+            title = f"{market_cn}{probe_cn}已恢复正常"
         else:
-            title = f"{market_label} {run.probe_type.value} {run.status.value.upper()}"
+            title = f"{market_cn}{probe_cn}{status_cn}"
 
         card = build_feishu_card(
             title=title,
@@ -229,9 +241,9 @@ class MonitorService:
             summary=run.summary,
             issues=run.issues,
             metrics={
-                "Status": run.status.value.upper(),
-                "Latency": f"{run.latency_ms:.0f}ms",
-                "Action": decision.action,
+                "当前状态": status_cn,
+                "探测耗时": f"{run.latency_ms:.0f}ms",
+                "触发动作": format_action_label(decision.action),
             },
             dashboard_url=self.settings.dashboard_public_url,
             market=run.market,
@@ -533,25 +545,27 @@ class MonitorService:
 
     async def send_test_feishu(self, *, dry_run: bool = False) -> FeishuSendResult:
         snapshot = self.get_dashboard_snapshot()
+        mode_cn = "实时模式" if snapshot.mode == "live" else "演示模式"
+        status_cn = format_status_label(snapshot.overall_status)
         card = build_feishu_card(
-            title="Artifin Data Monitor Test Alert",
+            title="Artifin 数据监控飞书告警测试",
             severity=AlertSeverity.P2 if snapshot.overall_status == ProbeStatus.DEGRADED else (
                 AlertSeverity.P1 if snapshot.overall_status == ProbeStatus.FAILED else AlertSeverity.RECOVERY
             ),
             summary=(
-                f"Connectivity test from artifin-data-monitor ({snapshot.mode} mode). "
-                f"Overall status: {snapshot.overall_status.value.upper()}."
+                f"来自 Artifin 数据状态监控的连通性测试（{mode_cn}），"
+                f"当前整体状态：{status_cn}。"
             ),
             issues=[
-                f"/healthz: {'OK' if snapshot.healthz_ok else 'FAIL'} ({snapshot.healthz_latency_ms or 0:.0f}ms)",
-                f"Quote availability: {snapshot.summary.availability_pct:.1f}% (p95 {snapshot.summary.p95_latency_ms:.0f}ms)",
-                f"Daily completeness: OHLC {snapshot.summary.daily_completeness_pct:.1f}%, PE {snapshot.summary.pe_completeness_pct:.1f}%",
+                f"健康检查 /healthz：{'正常' if snapshot.healthz_ok else '异常'}（耗时 {snapshot.healthz_latency_ms or 0:.0f}ms）",
+                f"实时行情可用率：{snapshot.summary.availability_pct:.1f}%（P95 延迟 {snapshot.summary.p95_latency_ms:.0f}ms）",
+                f"日线数据完整性：OHLC {snapshot.summary.daily_completeness_pct:.1f}%，PE {snapshot.summary.pe_completeness_pct:.1f}%",
             ],
             metrics={
-                "Mode": snapshot.mode.upper(),
-                "Active Alerts": str(snapshot.summary.active_alerts),
-                "Degraded": str(snapshot.summary.degraded_checks),
-                "Failed": str(snapshot.summary.failed_checks),
+                "运行模式": mode_cn,
+                "活跃告警": f"{snapshot.summary.active_alerts} 条",
+                "降级项": f"{snapshot.summary.degraded_checks} 项",
+                "异常项": f"{snapshot.summary.failed_checks} 项",
             },
             dashboard_url=self.settings.dashboard_public_url,
             is_demo=snapshot.mode == "demo",

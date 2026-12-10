@@ -89,7 +89,7 @@ def evaluate_daily_completeness(
                     trade_date=trade_date,
                     status="failed",
                     missing_fields=["row"],
-                    issue_summary="missing daily bar",
+                    issue_summary="缺失当日日线记录",
                 )
             )
             continue
@@ -102,7 +102,7 @@ def evaluate_daily_completeness(
                     status="suspended",
                     finality=bar.finality,
                     missing_fields=[],
-                    issue_summary="suspended",
+                    issue_summary="停牌",
                 )
             )
             continue
@@ -135,13 +135,13 @@ def evaluate_daily_completeness(
         ohlc_incomplete = bool(cell_missing)
         if has_high and has_low and bar.low is not None and bar.high is not None and bar.low > bar.high:
             ohlc_incomplete = True
-            cell_issues.append("low > high")
+            cell_issues.append("最低价高于最高价")
 
         if ohlc_incomplete:
             ohlc_bad_dates.append(trade_date)
             cell_status = "failed"
             if cell_missing:
-                cell_issues.append(f"missing {', '.join(cell_missing)}")
+                cell_issues.append(f"缺失字段：{', '.join(cell_missing)}")
 
         if not pe_required:
             pe_ok += 1
@@ -154,14 +154,14 @@ def evaluate_daily_completeness(
             else:
                 cell_missing.append("pe")
                 pe_missing_dates.append(trade_date)
-                cell_issues.append("missing positive PE")
+                cell_issues.append("缺失有效正值 PE")
                 if cell_status == "ok":
                     cell_status = "degraded"
 
         finality_norm = (bar.finality or "").strip().lower()
         if trade_date < today_trade_date and finality_norm == "provisional":
             provisional_stale_dates.append(trade_date)
-            cell_issues.append("stale provisional finality")
+            cell_issues.append("历史日线仍为暂定版 (provisional)")
             if cell_status == "ok":
                 cell_status = "degraded"
 
@@ -173,7 +173,7 @@ def evaluate_daily_completeness(
         if upstream_missing:
             cell_missing.extend(upstream_missing)
             quality_flagged_dates.append(trade_date)
-            cell_issues.append(f"upstream missing: {', '.join(upstream_missing)}")
+            cell_issues.append(f"上游标记缺失：{', '.join(upstream_missing)}")
             if cell_status == "ok":
                 cell_status = "degraded"
 
@@ -181,7 +181,7 @@ def evaluate_daily_completeness(
         if q_flag and q_flag not in _CLEAN_QUALITY_FLAGS:
             if trade_date not in quality_flagged_dates:
                 quality_flagged_dates.append(trade_date)
-            cell_issues.append(f"quality_flag={bar.quality_flag}")
+            cell_issues.append(f"质量标记异常：{bar.quality_flag}")
             if q_flag in _SEVERE_QUALITY_FLAGS:
                 cell_status = "failed"
             elif cell_status == "ok":
@@ -212,22 +212,22 @@ def evaluate_daily_completeness(
 
     if missing_dates:
         status = escalate_status(status, ProbeStatus.FAILED)
-        issues.append(f"missing {len(missing_dates)} daily bar(s): {', '.join(missing_dates[:5])}")
+        issues.append(f"缺失 {len(missing_dates)} 个交易日日线：{', '.join(missing_dates[:5])}")
 
     if ohlc_bad_dates:
         status = escalate_status(status, ProbeStatus.FAILED)
-        issues.append(f"incomplete OHLC on {len(ohlc_bad_dates)} day(s): {', '.join(ohlc_bad_dates[:5])}")
+        issues.append(f"有 {len(ohlc_bad_dates)} 个交易日 OHLC 不完整：{', '.join(ohlc_bad_dates[:5])}")
 
     if open_complete_pct < thresholds.daily_completeness_warn_pct:
         status = escalate_status(status, ProbeStatus.FAILED)
         issues.append(
-            f"open completeness {open_complete_pct:.1f}% < {thresholds.daily_completeness_warn_pct:.1f}%"
+            f"开盘价完整率 {open_complete_pct:.1f}% < 阈值 {thresholds.daily_completeness_warn_pct:.1f}%"
         )
 
     if close_complete_pct < thresholds.daily_completeness_warn_pct:
         status = escalate_status(status, ProbeStatus.FAILED)
         issues.append(
-            f"close completeness {close_complete_pct:.1f}% < {thresholds.daily_completeness_warn_pct:.1f}%"
+            f"收盘价完整率 {close_complete_pct:.1f}% < 阈值 {thresholds.daily_completeness_warn_pct:.1f}%"
         )
 
     if pe_required and pe_missing_dates:
@@ -238,14 +238,14 @@ def evaluate_daily_completeness(
         )
         status = escalate_status(status, pe_severity)
         issues.append(
-            f"PE missing on {len(pe_missing_dates)} day(s) ({pe_complete_pct:.1f}% complete): "
+            f"有 {len(pe_missing_dates)} 个交易日缺失 PE（完整率 {pe_complete_pct:.1f}%）："
             f"{', '.join(pe_missing_dates[:5])}"
         )
 
     if provisional_stale_dates:
         status = escalate_status(status, ProbeStatus.DEGRADED)
         issues.append(
-            f"stale provisional bars on {len(provisional_stale_dates)} historical day(s): "
+            f"有 {len(provisional_stale_dates)} 个历史交易日仍为暂定版："
             f"{', '.join(provisional_stale_dates[:5])}"
         )
 
@@ -253,7 +253,7 @@ def evaluate_daily_completeness(
         has_severe = any(day.status == "failed" for day in days if day.trade_date in quality_flagged_dates)
         status = escalate_status(status, ProbeStatus.FAILED if has_severe else ProbeStatus.DEGRADED)
         issues.append(
-            f"quality anomalies on {len(quality_flagged_dates)} day(s): {', '.join(quality_flagged_dates[:5])}"
+            f"有 {len(quality_flagged_dates)} 个交易日存在质量标记异常：{', '.join(quality_flagged_dates[:5])}"
         )
 
     return DailySymbolCompleteness(
@@ -316,41 +316,41 @@ def evaluate_daily_timeliness(
     if t2_minutes is not None:
         if t2_minutes <= sla:
             status = ProbeStatus.OK
-            note = f"final landed in {t2_minutes:.1f}m (SLA {sla}m)"
+            note = f"终版于收盘后 {t2_minutes:.1f} 分钟落地（SLA {sla} 分钟）"
         elif t2_minutes <= sla * 1.5:
             status = ProbeStatus.DEGRADED
-            note = f"final exceeded SLA: {t2_minutes:.1f}m > {sla}m"
+            note = f"终版落地超时：{t2_minutes:.1f} 分钟 > SLA {sla} 分钟"
         else:
             status = ProbeStatus.FAILED
-            note = f"final severely late: {t2_minutes:.1f}m > {sla * 1.5:.0f}m"
+            note = f"终版严重超时：{t2_minutes:.1f} 分钟 > {sla * 1.5:.0f} 分钟"
     elif bar_final_present:
         status = ProbeStatus.OK
-        note = "final landed (ingested_at unavailable)"
+        note = "终版已落地（上游未返回 ingested_at 时间戳）"
     elif now_utc is not None:
         utc_now = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
         elapsed_min = round((utc_now - close_utc).total_seconds() / 60.0, 1)
         if elapsed_min < 0:
             status = ProbeStatus.OK
-            note = "before market close"
+            note = "尚未收盘"
         elif elapsed_min <= sla:
             status = ProbeStatus.OK
             note = (
-                f"provisional landed ({t1_minutes:.1f}m), final within {sla}m SLA"
+                f"暂定版已落地（{t1_minutes:.1f} 分钟），终版处于 {sla} 分钟 SLA 窗口内"
                 if t1_minutes is not None
-                else f"within {sla}m post-close SLA window"
+                else f"处于收盘后 {sla} 分钟 SLA 窗口内"
             )
         elif elapsed_min <= sla * 1.5:
             status = ProbeStatus.DEGRADED
-            note = f"final overdue: {elapsed_min:.1f}m since close > {sla}m SLA"
+            note = f"终版超时未落地：距收盘已 {elapsed_min:.1f} 分钟 > SLA {sla} 分钟"
         else:
             status = ProbeStatus.FAILED
-            note = f"final missing beyond SLA: {elapsed_min:.1f}m since close"
+            note = f"终版严重缺失：距收盘已 {elapsed_min:.1f} 分钟"
     elif t1_minutes is not None:
         status = ProbeStatus.DEGRADED if t1_minutes > sla else ProbeStatus.OK
-        note = f"provisional landed ({t1_minutes:.1f}m), awaiting final"
+        note = f"暂定版已落地（{t1_minutes:.1f} 分钟），等待终版更新"
     else:
         status = ProbeStatus.FAILED
-        note = "daily bar not landed"
+        note = "当日日线尚未落地"
 
     return DailyTimelinessPoint(
         trade_date=trade_date[:10],

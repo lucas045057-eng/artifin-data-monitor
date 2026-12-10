@@ -88,8 +88,8 @@ def _parse_datasets(
             if not note:
                 if entry.get("staleness_hours") is not None and st != ProbeStatus.OK:
                     note = (
-                        f"staleness {entry['staleness_hours']}h / "
-                        f"max {entry.get('max_staleness_hours')}h ({entry.get('pipeline', '')})"
+                        f"数据陈旧 {entry['staleness_hours']}h / "
+                        f"阈值 {entry.get('max_staleness_hours')}h ({entry.get('pipeline', '')})"
                     )
                 elif entry.get("pipeline"):
                     note = str(entry.get("pipeline"))
@@ -137,7 +137,7 @@ class PlatformStatusProbe:
         issues: list[str] = []
         if not healthz_res.ok:
             issues.append(
-                f"/healthz failed: {healthz_res.error_code} ({healthz_res.error_message})"
+                f"健康检查 /healthz 失败：{healthz_res.error_code}（{healthz_res.error_message}）"
             )
 
         datasets: list[PlatformDatasetStatus] = []
@@ -148,10 +148,10 @@ class PlatformStatusProbe:
             )
             if not status_res.ok:
                 overall = escalate_status(overall, ProbeStatus.DEGRADED)
-                issues.append(f"/data-status failed: {status_res.error_code}")
+                issues.append(f"接口 /data-status 获取失败：{status_res.error_code}")
             if not quality_res.ok and (not status_res.ok or quality_res.error_code != "TIMEOUT"):
                 overall = escalate_status(overall, ProbeStatus.DEGRADED)
-                issues.append(f"/internal/market/data-quality failed: {quality_res.error_code}")
+                issues.append(f"接口 /internal/market/data-quality 获取失败：{quality_res.error_code}")
 
             datasets = _parse_datasets(
                 status_res.data if status_res.ok else None,
@@ -160,11 +160,12 @@ class PlatformStatusProbe:
             for ds in datasets:
                 overall = escalate_status(overall, ds.status)
                 if ds.status != ProbeStatus.OK:
-                    issues.append(f"dataset {ds.dataset}: {ds.note or ds.status.value}")
+                    status_text = "异常" if ds.status == ProbeStatus.FAILED else "降级"
+                    issues.append(f"数据集 {ds.dataset}：{ds.note or status_text}")
 
         summary = (
-            f"platform healthz={'OK' if healthz_res.ok else 'FAIL'} "
-            f"({healthz_res.latency_ms:.0f}ms), {len(datasets)} datasets"
+            f"平台健康检查 {'正常' if healthz_res.ok else '异常'} "
+            f"（{healthz_res.latency_ms:.0f}ms），共检查 {len(datasets)} 个数据集"
         )
         return [
             ProbeRunRecord(

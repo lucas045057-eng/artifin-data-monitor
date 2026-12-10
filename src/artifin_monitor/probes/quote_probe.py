@@ -132,9 +132,14 @@ class QuoteProbe:
                     issues.append(f"{item.symbol}: {issue}")
 
             ok_count = sum(1 for item in items if item.status == ProbeStatus.OK)
+            slot_label = next(
+                (slot.label for slot in market_cfg.time_slots if slot.id == slot_id),
+                "非交易时段" if slot_id == "off_hours" else slot_id,
+            )
+            market_name = market_cfg.name or mkt.value
             summary = (
-                f"{mkt.value} quote probe ({slot_id}): {ok_count}/{len(items)} OK, "
-                f"p95={_p95(latencies):.0f}ms"
+                f"{market_name}实时行情探测（{slot_label}）：{ok_count}/{len(items)} 正常，"
+                f"P95 延迟 {_p95(latencies):.0f}ms"
             )
             records.append(
                 ProbeRunRecord(
@@ -194,7 +199,7 @@ class CallAuctionProbe:
                         market=mkt,
                         status=ProbeStatus.OK,
                         latency_ms=0.0,
-                        summary=f"{mkt.value} call auction ({local_today}): market closed",
+                        summary=f"{market_cfg.name or mkt.value}集合竞价（{local_today}）：休市未开盘",
                         issues=[],
                         is_demo=False,
                         checked_at=checked_at,
@@ -304,7 +309,7 @@ class CallAuctionProbe:
             if not rows_res.ok:
                 overall = ProbeStatus.FAILED
                 issues.append(
-                    f"call_auction fetch failed: {rows_res.error_code} ({rows_res.error_message})"
+                    f"集合竞价接口请求失败：{rows_res.error_code}（{rows_res.error_message}）"
                 )
             for item in items:
                 overall = escalate_status(overall, item.status)
@@ -319,7 +324,7 @@ class CallAuctionProbe:
                     market=mkt,
                     status=overall,
                     latency_ms=rows_res.latency_ms or elapsed_ms,
-                    summary=f"{mkt.value} call auction ({local_today}): {ok_count}/{len(items)} OK",
+                    summary=f"{market_cfg.name or mkt.value}集合竞价（{local_today}）：{ok_count}/{len(items)} 正常",
                     issues=issues,
                     is_demo=False,
                     checked_at=checked_at,

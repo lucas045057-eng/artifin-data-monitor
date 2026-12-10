@@ -118,7 +118,7 @@ def evaluate_quote_sample(
 
     if not fetch_result.ok or fetch_result.data is None:
         code = fetch_result.error_code or "QUOTE_FETCH_FAILED"
-        msg = fetch_result.error_message or "upstream quote unavailable"
+        msg = fetch_result.error_message or "上游行情不可用"
         return QuoteCheckItem(
             symbol=symbol_cfg.symbol,
             name=symbol_cfg.name,
@@ -131,7 +131,7 @@ def evaluate_quote_sample(
             ref_price=ref_price,
             ref_open=ref_open,
             ref_source=ref_source,
-            issues=[f"{code}: {msg}"],
+            issues=[f"{code}：{msg}"],
             checked_at=checked_at,
         )
 
@@ -142,27 +142,27 @@ def evaluate_quote_sample(
     if fetch_result.latency_ms > thresholds.quote_latency_warn_ms:
         status = escalate_status(status, ProbeStatus.DEGRADED)
         issues.append(
-            f"high latency: {fetch_result.latency_ms:.0f}ms > {thresholds.quote_latency_warn_ms}ms"
+            f"请求延迟偏慢：{fetch_result.latency_ms:.0f}ms > {thresholds.quote_latency_warn_ms}ms"
         )
 
     if quote.price is None or quote.price <= 0:
         status = escalate_status(status, ProbeStatus.FAILED)
-        issues.append("missing or non-positive price")
+        issues.append("最新价缺失或非正数")
 
     if is_active_session:
         quote_type_norm = (quote.quote_type or "").strip().lower()
         if quote_type_norm in {"delayed", "eod"}:
             status = escalate_status(status, ProbeStatus.DEGRADED)
-            issues.append(f"silent degradation: quote_type={quote.quote_type} during {time_slot}")
+            issues.append(f"静默降级：在 {time_slot} 时段返回 quote_type={quote.quote_type}")
 
         if quote.fallback_reason and quote.fallback_reason.strip():
             status = escalate_status(status, ProbeStatus.DEGRADED)
-            issues.append(f"fallback active: {quote.fallback_reason.strip()}")
+            issues.append(f"已触发兜底回退：{quote.fallback_reason.strip()}")
 
         max_delay_minutes = thresholds.quote_stale_seconds / 60.0
         if quote.delay_minutes is not None and quote.delay_minutes > max_delay_minutes:
             status = escalate_status(status, ProbeStatus.DEGRADED)
-            issues.append(f"quote delayed by {quote.delay_minutes:.1f}m")
+            issues.append(f"行情延迟 {quote.delay_minutes:.1f} 分钟")
 
         as_of_dt = _parse_iso_timestamp(quote.as_of, _MARKET_TZ[market])
         if as_of_dt is not None:
@@ -170,13 +170,13 @@ def evaluate_quote_sample(
             if age_seconds > thresholds.quote_stale_seconds:
                 status = escalate_status(status, ProbeStatus.DEGRADED)
                 issues.append(
-                    f"stale quote: as_of is {int(age_seconds)}s old > {thresholds.quote_stale_seconds}s"
+                    f"行情时间戳过旧：as_of 已滞后 {int(age_seconds)} 秒 > {thresholds.quote_stale_seconds} 秒"
                 )
 
         is_pre_open = time_slot.endswith(("_call_auction", "_pre_open", "_pre_market"))
         if not is_pre_open and (quote.open is None or quote.open <= 0):
             status = escalate_status(status, ProbeStatus.FAILED)
-            issues.append(f"missing or non-positive open price during {time_slot}")
+            issues.append(f"在 {time_slot} 交易时段开盘价缺失或非正数")
 
     price_diff_pct: float | None = None
     if quote.price is not None and quote.price > 0 and ref_price is not None and ref_price > 0:
@@ -185,12 +185,12 @@ def evaluate_quote_sample(
         if abs_price_diff > thresholds.price_diff_pct_limit * 2:
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(
-                f"price diff vs {ref_source} {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit * 2:.2f}%"
+                f"与 {ref_source} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit * 2:.2f}%"
             )
         elif abs_price_diff > thresholds.price_diff_pct_limit:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(
-                f"price diff vs {ref_source} {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit:.2f}%"
+                f"与 {ref_source} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit:.2f}%"
             )
 
     open_diff_pct: float | None = None
@@ -200,12 +200,12 @@ def evaluate_quote_sample(
         if abs_open_diff > thresholds.open_diff_pct_limit * 2:
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(
-                f"open diff vs {ref_source} {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit * 2:.2f}%"
+                f"与 {ref_source} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit * 2:.2f}%"
             )
         elif abs_open_diff > thresholds.open_diff_pct_limit:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(
-                f"open diff vs {ref_source} {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit:.2f}%"
+                f"与 {ref_source} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit:.2f}%"
             )
 
     return QuoteCheckItem(
@@ -253,7 +253,7 @@ def evaluate_call_auction(
             official_open=official_open,
             ref_open=ref_open,
             status=ProbeStatus.FAILED,
-            issues=[f"missing call auction row for {trade_date}"],
+            issues=[f"缺失 {trade_date} 集合竞价数据"],
         )
 
     status = ProbeStatus.OK
@@ -262,7 +262,7 @@ def evaluate_call_auction(
 
     if indicative is None or indicative <= 0:
         status = escalate_status(status, ProbeStatus.FAILED)
-        issues.append("missing or non-positive indicative_price")
+        issues.append("缺失有效集合竞价参考价 (indicative_price)")
 
     diff_vs_open_pct: float | None = None
     if indicative is not None and indicative > 0 and official_open is not None and official_open > 0:
@@ -271,13 +271,13 @@ def evaluate_call_auction(
         if abs_open_diff > thresholds.call_auction_diff_pct_limit * 2:
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(
-                f"indicative vs official open diff {diff_vs_open_pct:+.3f}% > "
+                f"竞价参考价与正式开盘价偏差 {diff_vs_open_pct:+.3f}% > "
                 f"{thresholds.call_auction_diff_pct_limit * 2:.2f}%"
             )
         elif abs_open_diff > thresholds.call_auction_diff_pct_limit:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(
-                f"indicative vs official open diff {diff_vs_open_pct:+.3f}% > "
+                f"竞价参考价与正式开盘价偏差 {diff_vs_open_pct:+.3f}% > "
                 f"{thresholds.call_auction_diff_pct_limit:.2f}%"
             )
 
@@ -288,13 +288,13 @@ def evaluate_call_auction(
         if abs_ref_diff > thresholds.call_auction_diff_pct_limit * 2:
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(
-                f"indicative vs ref open diff {diff_vs_ref_pct:+.3f}% > "
+                f"竞价参考价与基准开盘价偏差 {diff_vs_ref_pct:+.3f}% > "
                 f"{thresholds.call_auction_diff_pct_limit * 2:.2f}%"
             )
         elif abs_ref_diff > thresholds.call_auction_diff_pct_limit:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(
-                f"indicative vs ref open diff {diff_vs_ref_pct:+.3f}% > "
+                f"竞价参考价与基准开盘价偏差 {diff_vs_ref_pct:+.3f}% > "
                 f"{thresholds.call_auction_diff_pct_limit:.2f}%"
             )
 

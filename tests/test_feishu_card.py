@@ -17,28 +17,40 @@ from artifin_monitor.models import AlertSeverity, Market, ProbeType
 
 
 def test_build_feishu_card_templates_and_structure() -> None:
-    expected_colors = {
-        AlertSeverity.P1: "red",
-        AlertSeverity.P2: "orange",
-        AlertSeverity.RECOVERY: "green",
+    expected = {
+        AlertSeverity.P1: ("red", "P1 严重告警"),
+        AlertSeverity.P2: ("orange", "P2 预警"),
+        AlertSeverity.RECOVERY: ("green", "恢复通知"),
     }
-    for severity, color in expected_colors.items():
+    for severity, (color, badge) in expected.items():
         card = build_feishu_card(
-            title="CN Quote Probe Alert",
+            title="A股实时行情异常",
             severity=severity,
-            summary="2 symbols degraded",
-            issues=["600519.SH: stale quote", "000001.SZ: high latency"],
-            metrics={"Availability": "90.0%", "P95": "1620ms"},
+            summary="2 个标的处于降级状态",
+            issues=["600519.SH：行情时间戳过旧", "000001.SZ：请求延迟偏慢"],
+            metrics={"可用率": "90.0%", "P95 延迟": "1620ms"},
             dashboard_url="https://monitor.example.com",
             market=Market.CN,
             probe_type=ProbeType.QUOTE,
+            occurred_at="2026-12-10T02:30:00+00:00",
             is_demo=False,
         )
         assert card["msg_type"] == "interactive"
-        assert card["card"]["header"]["template"] == color
+        header = card["card"]["header"]
+        assert header["template"] == color
+        assert header["title"]["content"] == f"[{badge}] A股实时行情异常"
+
         elements = card["card"]["elements"]
+        serialized = json.dumps(elements, ensure_ascii=False)
+        assert "**状态摘要**" in serialized
+        assert "**所属市场**\\nA股 (CN)" in serialized
+        assert "**监控项**\\n实时行情" in serialized
+        assert "**详细诊断**" in serialized
+        assert "Artifin 数据状态监控 | 2026-12-10 10:30:00 (UTC+8)" in serialized
+
         action_blocks = [el for el in elements if el.get("tag") == "action"]
         assert len(action_blocks) == 1
+        assert action_blocks[0]["actions"][0]["text"]["content"] == "查看数据监控看板"
         assert action_blocks[0]["actions"][0]["url"] == "https://monitor.example.com"
 
 

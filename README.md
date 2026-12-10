@@ -13,7 +13,7 @@
   - 近一个月交易日完整性审计（动态拉取官方交易日历，核对缺失交易日、`open` / `close` / `pe` / `pe_ttm` 完整率，区分停牌股与亏损股/ETF/指数的合理边界，并检查历史日期是否卡在 `finality=provisional`）。
   - 收盘后更新实时性测速（记录 T1 临时日线可见耗时与 T2 正式 `final` 日线落库耗时，对照市场 SLA 触发超时告警）。
 - 平台状态聚合（`/healthz` 公开存活探针，配置 Key 后同步拉取 `/data-status` 与 `/internal/market/data-quality`）。
-- 飞书机器人告警（状态机去重、冷却防刷屏、P1/P2 分级与恢复通知、可选 HMAC-SHA256 签名，并在 H5 页面支持交互式卡片可视化预览与测试发送）。
+- 飞书机器人告警（状态机去重、冷却防刷屏、P1/P2 分级与恢复通知、全中文告警卡片与北京时间 `UTC+8` 标注、可选 HMAC-SHA256 签名，并在 H5 页面支持交互式卡片可视化预览与测试发送）。
 
 ## 快速启动
 
@@ -61,6 +61,13 @@ docker compose up -d --build
 ```
 
 多阶段 `Dockerfile` 会自动编译 `frontend/` 并将静态 H5 资源打包进 FastAPI 容器，单端口 `8000` 同时提供 H5 页面与 `/api/*` 接口。
+
+### 4. Render 云端 H5 部署
+
+仓库根目录已提供 [`render.yaml`](render.yaml) Blueprint，可直接通过 Render（Docker Free 免费实例）部署公网 H5 与后端服务：
+
+- 在 Render 控制台连接本 GitHub 仓库（Web Service / Blueprint），自动按 `Dockerfile` 构建并监听 `/healthz` 健康检查。
+- `ARTI_DATA_API_KEY`、`FEISHU_WEBHOOK_URL`、`DASHBOARD_PUBLIC_URL` 均通过 Render 环境变量安全注入，绝不提交进 Git 仓库。
 
 ## 架构与扩展方式
 

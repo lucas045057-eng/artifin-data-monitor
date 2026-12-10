@@ -6,11 +6,14 @@ import hmac
 import time
 from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import BaseModel
 
-from artifin_monitor.models import AlertSeverity, Market, ProbeType
+from artifin_monitor.models import AlertSeverity, Market, ProbeStatus, ProbeType
+
+_CN_TZ = ZoneInfo("Asia/Shanghai")
 
 _SEVERITY_TEMPLATE: dict[AlertSeverity, str] = {
     AlertSeverity.P1: "red",
@@ -19,10 +22,80 @@ _SEVERITY_TEMPLATE: dict[AlertSeverity, str] = {
 }
 
 _SEVERITY_LABEL: dict[AlertSeverity, str] = {
-    AlertSeverity.P1: "P1 CRITICAL",
-    AlertSeverity.P2: "P2 WARNING",
-    AlertSeverity.RECOVERY: "RECOVERY",
+    AlertSeverity.P1: "P1 严重告警",
+    AlertSeverity.P2: "P2 预警",
+    AlertSeverity.RECOVERY: "恢复通知",
 }
+
+_MARKET_LABEL_SHORT: dict[Market, str] = {
+    Market.CN: "A股",
+    Market.HK: "港股",
+    Market.US: "美股",
+}
+
+_MARKET_LABEL_FULL: dict[Market, str] = {
+    Market.CN: "A股 (CN)",
+    Market.HK: "港股 (HK)",
+    Market.US: "美股 (US)",
+}
+
+_PROBE_LABEL: dict[ProbeType, str] = {
+    ProbeType.PLATFORM_STATUS: "平台状态",
+    ProbeType.QUOTE: "实时行情",
+    ProbeType.CALL_AUCTION: "集合竞价",
+    ProbeType.DAILY_COMPLETENESS: "日线完整性",
+    ProbeType.DAILY_TIMELINESS: "日线时效",
+}
+
+_STATUS_LABEL: dict[ProbeStatus, str] = {
+    ProbeStatus.OK: "正常",
+    ProbeStatus.DEGRADED: "降级",
+    ProbeStatus.FAILED: "异常",
+}
+
+_ACTION_LABEL: dict[str, str] = {
+    "fire": "首次触发",
+    "escalate": "告警升级",
+    "renotify": "持续提醒",
+    "resolve": "故障恢复",
+    "none": "无动作",
+}
+
+
+def format_market_label(market: Market | None, *, short: bool = False) -> str:
+    """Format market enum as Chinese display label."""
+    if market is None:
+        return "全市场"
+    mapping = _MARKET_LABEL_SHORT if short else _MARKET_LABEL_FULL
+    return mapping.get(market, market.value)
+
+
+def format_probe_label(probe_type: ProbeType) -> str:
+    """Format probe type as Chinese display label."""
+    return _PROBE_LABEL.get(probe_type, probe_type.value)
+
+
+def format_status_label(status: ProbeStatus) -> str:
+    """Format probe status as Chinese display label."""
+    return _STATUS_LABEL.get(status, status.value)
+
+
+def format_action_label(action: str) -> str:
+    """Format alert state machine action as Chinese display label."""
+    return _ACTION_LABEL.get(action, action)
+
+
+def _format_cn_timestamp(occurred_at: str | None) -> str:
+    if not occurred_at or not occurred_at.strip():
+        return datetime.now(_CN_TZ).strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
+    cleaned = occurred_at.strip()
+    try:
+        parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+    except ValueError:
+        return cleaned
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(_CN_TZ).strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
 
 
 class FeishuSendResult(BaseModel):
@@ -56,16 +129,16 @@ def build_feishu_card(
     """Build a Feishu interactive message card JSON payload."""
     template = _SEVERITY_TEMPLATE[severity]
     badge = _SEVERITY_LABEL[severity]
-    demo_prefix = "[DEMO] " if is_demo else ""
+    demo_prefix = "[演示] " if is_demo else ""
     header_title = f"{demo_prefix}[{badge}] {title}"
-    timestamp_str = occurred_at or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    timestamp_str = _format_cn_timestamp(occurred_at)
 
     elements: list[dict[str, Any]] = [
         {
             "tag": "div",
             "text": {
                 "tag": "lark_md",
-                "content": f"**Summary**\n{summary}",
+                "content": f"**状态摘要**\n{summary}",
             },
         }
     ]
@@ -75,14 +148,14 @@ def build_feishu_card(
         meta_fields.append(
             {
                 "is_short": True,
-                "text": {"tag": "lark_md", "content": f"**Market**\n{market.value}"},
+                "text": {"tag": "lark_md", "content": f"**所属市场**\n{format_market_label(market)}"},
             }
         )
     if probe_type is not None:
         meta_fields.append(
             {
                 "is_short": True,
-                "text": {"tag": "lark_md", "content": f"**Probe**\n{probe_type.value}"},
+                "text": {"tag": "lark_md", "content": f"**监控项**\n{format_probe_label(probe_type)}"},
             }
         )
     if metrics:
@@ -100,14 +173,14 @@ def build_feishu_card(
     if issue_list:
         bullets = "\n".join(f"- {item}" for item in issue_list[:10])
         if len(issue_list) > 10:
-            bullets += f"\n- ... and {len(issue_list) - 10} more"
+            bullets += f"\n- ... 另有 {len(issue_list) - 10} 条异常详情"
         elements.append({"tag": "hr"})
         elements.append(
             {
                 "tag": "div",
                 "text": {
                     "tag": "lark_md",
-                    "content": f"**Details**\n{bullets}",
+                    "content": f"**详细诊断**\n{bullets}",
                 },
             }
         )
@@ -120,7 +193,7 @@ def build_feishu_card(
                 "actions": [
                     {
                         "tag": "button",
-                        "text": {"tag": "plain_text", "content": "View Data Monitor Dashboard"},
+                        "text": {"tag": "plain_text", "content": "查看数据监控看板"},
                         "type": "primary",
                         "url": dashboard_url.strip(),
                     }
@@ -134,7 +207,7 @@ def build_feishu_card(
             "elements": [
                 {
                     "tag": "plain_text",
-                    "content": f"artifin-data-monitor | {timestamp_str}",
+                    "content": f"Artifin 数据状态监控 | {timestamp_str}",
                 }
             ],
         }

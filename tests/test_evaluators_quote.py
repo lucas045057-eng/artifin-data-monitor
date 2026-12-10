@@ -218,8 +218,8 @@ def test_evaluate_quote_sample_catches_silent_degradation_and_stale_as_of() -> N
     )
     assert item.status == ProbeStatus.DEGRADED
     assert any("quote_type=delayed" in msg for msg in item.issues)
-    assert any("fallback active" in msg for msg in item.issues)
-    assert any("stale quote" in msg for msg in item.issues)
+    assert any("兜底回退" in msg for msg in item.issues)
+    assert any("过旧" in msg for msg in item.issues)
 
     # Outside active session, eod quote should not trigger silent degradation false alarm.
     off_item = evaluate_quote_sample(
@@ -285,8 +285,8 @@ def test_evaluate_quote_sample_latency_missing_open_and_diff_thresholds() -> Non
         now_utc=now,
     )
     assert degraded.status == ProbeStatus.DEGRADED
-    assert any("high latency" in msg for msg in degraded.issues)
-    assert any("price diff" in msg for msg in degraded.issues)
+    assert any("偏慢" in msg for msg in degraded.issues)
+    assert any("最新价" in msg and "偏差" in msg for msg in degraded.issues)
 
     # Price diff > 2x limit (0.50% > 0.30%) -> FAILED
     severe_diff = evaluate_quote_sample(
@@ -361,7 +361,7 @@ def test_evaluate_quote_sample_latency_missing_open_and_diff_thresholds() -> Non
         now_utc=now,
     )
     assert missing_open.status == ProbeStatus.FAILED
-    assert any("open price" in msg for msg in missing_open.issues)
+    assert any("开盘价" in msg for msg in missing_open.issues)
 
 
 def test_evaluate_call_auction_rules() -> None:

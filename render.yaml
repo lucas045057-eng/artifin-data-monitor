@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: artifin-data-monitor
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: ARTI_DATA_BASE_URL
+        value: https://data.artifin.ai
+      - key: ARTI_DATA_API_KEY
+        sync: false
+      - key: FEISHU_WEBHOOK_URL
+        sync: false
+      - key: FEISHU_WEBHOOK_SECRET
+        sync: false
+      - key: DASHBOARD_PUBLIC_URL
+        sync: false
+      - key: ENABLE_SCHEDULER
+        value: "true"
+      - key: ALERT_COOLDOWN_MINUTES
+        value: "30"
+      - key: CONSECUTIVE_FAILURES_TO_ALERT
+        value: "1"

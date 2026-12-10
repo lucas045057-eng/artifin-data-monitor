@@ -140,7 +140,7 @@ class DailyCompletenessProbe:
                     ctx.config.thresholds,
                     today_trade_date=today_str,
                 )
-                return evaluated, None if ok else f"{sym.symbol}: fetch failed ({err})"
+                return evaluated, None if ok else f"{sym.symbol}: 日线获取失败（{err}）"
 
             results = list(await asyncio.gather(*(_check_symbol(sym) for sym in market_cfg.symbols)))
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
@@ -166,8 +166,8 @@ class DailyCompletenessProbe:
                     status=overall,
                     latency_ms=elapsed_ms,
                     summary=(
-                        f"{mkt.value} daily completeness ({len(expected_dates)}d): "
-                        f"OHLC {avg_close:.1f}%, PE {avg_pe:.1f}%"
+                        f"{market_cfg.name or mkt.value}日线完整性（近 {len(expected_dates)} 个交易日）："
+                        f"OHLC {avg_close:.1f}%，PE {avg_pe:.1f}%"
                     ),
                     issues=issues,
                     is_demo=False,
@@ -292,7 +292,7 @@ class DailyTimelinessProbe:
             issues: list[str] = []
             if not ok:
                 overall = ProbeStatus.FAILED
-                issues.append(f"{anchor.symbol} daily fetch failed: {err}")
+                issues.append(f"{anchor.symbol} 日线获取失败：{err}")
             for pt in points:
                 overall = escalate_status(overall, pt.status)
                 if pt.status != ProbeStatus.OK:
@@ -302,7 +302,7 @@ class DailyTimelinessProbe:
                 (p.t2_final_minutes for p in reversed(points) if p.t2_final_minutes is not None),
                 None,
             )
-            t2_label = f"{latest_t2:.1f}m" if latest_t2 is not None else "pending"
+            t2_label = f"{latest_t2:.1f} 分钟" if latest_t2 is not None else "待落地"
             records.append(
                 ProbeRunRecord(
                     run_id=uuid.uuid4().hex[:12],
@@ -310,7 +310,7 @@ class DailyTimelinessProbe:
                     market=mkt,
                     status=overall,
                     latency_ms=elapsed_ms,
-                    summary=f"{mkt.value} daily timeliness (SLA {market_cfg.daily_sla_minutes}m): latest T2={t2_label}",
+                    summary=f"{market_cfg.name or mkt.value}日线时效（SLA {market_cfg.daily_sla_minutes} 分钟）：最新 T2 {t2_label}",
                     issues=issues,
                     is_demo=False,
                     checked_at=checked_at,
