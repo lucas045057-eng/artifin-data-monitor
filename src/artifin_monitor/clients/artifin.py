@@ -125,7 +125,6 @@ class ArtifinClient:
         cleaned_key = api_key.strip()
         if cleaned_key:
             headers["X-API-Key"] = cleaned_key
-            headers["Authorization"] = f"Bearer {cleaned_key}"
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
             timeout=timeout,
@@ -146,10 +145,15 @@ class ArtifinClient:
         self,
         path: str,
         params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
     ) -> FetchResult[Any]:
         start = time.perf_counter()
         try:
-            response = await self._client.get(path, params=params)
+            kwargs: dict[str, Any] = {"params": params}
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            response = await self._client.get(path, **kwargs)
         except httpx.TimeoutException as exc:
             latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
             return FetchResult(
@@ -324,16 +328,20 @@ class ArtifinClient:
 
     async def get_call_auction_rows(
         self,
-        start_date: str,
-        end_date: str,
+        start_date: str | None = None,
+        end_date: str | None = None,
         limit: int = 500,
         subject_key: str | None = None,
+        include_total: bool = False,
     ) -> FetchResult[list[CallAuctionRowRaw]]:
         params: dict[str, Any] = {
-            "start_date": start_date,
-            "end_date": end_date,
             "limit": limit,
+            "include_total": "true" if include_total else "false",
         }
+        if start_date:
+            params["start_date"] = start_date
+        if end_date:
+            params["end_date"] = end_date
         if subject_key:
             params["subject_key"] = subject_key
         raw = await self._request_json(
@@ -363,7 +371,10 @@ class ArtifinClient:
             if not isinstance(item, dict):
                 continue
             try:
-                rows.append(CallAuctionRowRaw.model_validate(item))
+                row = CallAuctionRowRaw.model_validate(item)
+                if "." not in row.symbol and row.exchange:
+                    row.symbol = f"{row.symbol}.{row.exchange.upper()}"
+                rows.append(row)
             except ValidationError:
                 continue
         return FetchResult(
@@ -519,10 +530,15 @@ class ArtifinClient:
             data=wrapped,
         )
 
-    async def get_data_quality(self, limit: int = 50) -> FetchResult[dict[str, Any]]:
+    async def get_data_quality(
+        self,
+        limit: int = 50,
+        timeout: float = 4.0,
+    ) -> FetchResult[dict[str, Any]]:
         raw = await self._request_json(
             "/internal/market/data-quality",
             params={"limit": limit},
+            timeout=timeout,
         )
         if not raw.ok:
             return FetchResult(

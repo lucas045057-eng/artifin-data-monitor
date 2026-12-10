@@ -456,7 +456,40 @@ async def test_artifin_client_meta_fallback_v1_routes_and_healthz_rejection() ->
         if request.url.path == "/v1/cn/index/000300.SH/daily":
             return httpx.Response(200, json={"items": [{"trade_date": "2026-12-09", "open": 3950.0, "close": 3960.0}]})
         if request.url.path == "/v1/datasets/cn_stock_call_auction/rows":
-            return httpx.Response(200, json={"items": []})
+            assert "Authorization" not in request.headers
+            assert request.headers.get("X-API-Key") == "arti_ak_test"
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "trade_date": "2026-12-10",
+                            "symbol": "600199",
+                            "exchange": "SH",
+                            "indicative_price": 7.29,
+                            "matched_volume": 200000,
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/data-status":
+            return httpx.Response(
+                200,
+                json={
+                    "summary": {"total": 1, "healthy": 0, "stale": 1},
+                    "datasets": [
+                        {
+                            "dataset": "cn_stock_chip",
+                            "pipeline": "daily_cn_stock",
+                            "status": "stale",
+                            "last_success_at": "2026-10-07T09:12:12+00:00",
+                            "last_rows_written": 5561,
+                            "staleness_hours": 1534.9,
+                            "max_staleness_hours": 30,
+                        }
+                    ],
+                },
+            )
         return httpx.Response(404)
 
     async with ArtifinClient("https://data.artifin.ai", "arti_ak_test", transport=httpx.MockTransport(handler)) as client:
@@ -473,11 +506,22 @@ async def test_artifin_client_meta_fallback_v1_routes_and_healthz_rejection() ->
         idx_bars = await client.get_v1_stock_daily("CN", "000300.SH", "2026-12-01", "2026-12-09", asset_class=AssetClass.INDEX)
         assert idx_bars.ok is True and len(idx_bars.data or []) == 1
 
-        await client.get_call_auction_rows("2026-12-10", "2026-12-10", limit=50, subject_key="600519.SH")
+        ca = await client.get_call_auction_rows(limit=50, include_total=False)
+        assert ca.ok is True and ca.data is not None and ca.data[0].symbol == "600199.SH"
+
+        ds = await client.get_data_status()
+        assert ds.ok is True
+        from artifin_monitor.probes.platform_probe import _parse_datasets
+        parsed_ds = _parse_datasets(ds.data, None)
+        assert len(parsed_ds) == 1
+        assert parsed_ds[0].status == ProbeStatus.DEGRADED
+        assert parsed_ds[0].rows_today == 5561
+        assert parsed_ds[0].latest_trade_date == "2026-10-07"
+        assert "1534.9h" in (parsed_ds[0].note or "")
 
     assert ("/v1/cn/etf/510300.SH/daily", {"start_date": "2026-12-01", "end_date": "2026-12-09", "limit": "500"}) in seen
     assert ("/v1/cn/index/000300.SH/daily", {"start": "2026-12-01", "end": "2026-12-09", "limit": "500"}) in seen
-    assert ("/v1/datasets/cn_stock_call_auction/rows", {"start_date": "2026-12-10", "end_date": "2026-12-10", "limit": "50", "subject_key": "600519.SH"}) in seen
+    assert ("/v1/datasets/cn_stock_call_auction/rows", {"limit": "50", "include_total": "false"}) in seen
 
 
 @pytest.mark.asyncio
@@ -577,9 +621,16 @@ async def test_demo_to_live_isolation_and_feishu_retry_safety(tmp_path: Path) ->
             pr, op = prices.get(sym, (100.0, 100.0))
             return httpx.Response(200, json={"ok": True, "data": {"symbol": sym, "price": pr, "open": op, "quote_type": "realtime", "as_of": "2026-12-10T10:29:50+08:00"}})
         if p == "/v1/datasets/cn_stock_call_auction/rows":
-            sk = request.url.params.get("subject_key", "600519.SH")
-            opens = {"600519.SH": 1520.0, "000001.SZ": 11.35, "300750.SZ": 266.0}
-            return httpx.Response(200, json={"items": [{"trade_date": "2026-12-10", "symbol": sk, "indicative_price": opens.get(sk, 100.0)}]})
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {"trade_date": "2026-12-10", "symbol": "600519", "exchange": "SH", "indicative_price": 1520.0},
+                        {"trade_date": "2026-12-10", "symbol": "000001", "exchange": "SZ", "indicative_price": 11.35},
+                        {"trade_date": "2026-12-10", "symbol": "300750", "exchange": "SZ", "indicative_price": 266.0},
+                    ]
+                },
+            )
         if p == "/internal/market/trade-calendar":
             return httpx.Response(200, json={"ok": True, "data": ["2026-12-08", "2026-12-09", "2026-12-10"]})
         if p.startswith("/internal/market/daily-bars/"):

@@ -133,7 +133,7 @@ async def _cmd_probe_live(_args: argparse.Namespace) -> int:
             ("GET /healthz", await client.healthz()),
             ("GET /internal/market/quote/600519.SH", await client.get_quote("600519.SH", market="CN")),
             ("GET /internal/market/realtime/cn/quote/600519.SH", await client.get_realtime_cn_quote("600519.SH")),
-            ("GET /v1/datasets/cn_stock_call_auction/rows", await client.get_call_auction_rows(start_date, end_date, limit=5)),
+            ("GET /v1/datasets/cn_stock_call_auction/rows", await client.get_call_auction_rows(limit=10, include_total=False)),
             ("GET /internal/market/daily-bars/600519.SH", await client.get_daily_bars("600519.SH", start_date, end_date)),
             ("GET /internal/market/trade-calendar", await client.get_trade_calendar("CN", start_date, end_date)),
             ("GET /data-status", await client.get_data_status()),

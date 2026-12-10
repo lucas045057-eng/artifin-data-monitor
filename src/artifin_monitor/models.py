@@ -116,6 +116,7 @@ class CallAuctionRowRaw(BaseModel):
 
     trade_date: str
     symbol: str
+    exchange: str | None = None
     name: str | None = None
     auction_session: str | None = None
     source_event_time: str | None = None

@@ -62,13 +62,37 @@ def _parse_datasets(
             st = _normalize_dataset_status(
                 entry.get("status") or entry.get("health") or entry.get("quality_gate")
             )
-            latest_date = entry.get("latest_trade_date") or entry.get("max_trade_date") or entry.get("trade_date")
-            last_sync = entry.get("last_sync_at") or entry.get("updated_at") or entry.get("ingested_at")
+            last_sync = (
+                entry.get("last_sync_at")
+                or entry.get("last_success_at")
+                or entry.get("updated_at")
+                or entry.get("ingested_at")
+            )
+            latest_date = (
+                entry.get("latest_trade_date")
+                or entry.get("max_trade_date")
+                or entry.get("trade_date")
+                or (str(last_sync)[:10] if last_sync else None)
+            )
             q_gate = entry.get("quality_gate") or entry.get("gate_status") or (entry.get("status") if is_quality else None)
-            rows_today = entry.get("rows_today") if isinstance(entry.get("rows_today"), int) else (
-                entry.get("row_count") if isinstance(entry.get("row_count"), int) else None
+            rows_today = (
+                entry.get("rows_today")
+                if isinstance(entry.get("rows_today"), int)
+                else (
+                    entry.get("row_count")
+                    if isinstance(entry.get("row_count"), int)
+                    else (entry.get("last_rows_written") if isinstance(entry.get("last_rows_written"), int) else None)
+                )
             )
             note = entry.get("note") or entry.get("message") or entry.get("summary")
+            if not note:
+                if entry.get("staleness_hours") is not None and st != ProbeStatus.OK:
+                    note = (
+                        f"staleness {entry['staleness_hours']}h / "
+                        f"max {entry.get('max_staleness_hours')}h ({entry.get('pipeline', '')})"
+                    )
+                elif entry.get("pipeline"):
+                    note = str(entry.get("pipeline"))
 
             existing = by_name.get(name)
             if existing is None:
@@ -125,7 +149,7 @@ class PlatformStatusProbe:
             if not status_res.ok:
                 overall = escalate_status(overall, ProbeStatus.DEGRADED)
                 issues.append(f"/data-status failed: {status_res.error_code}")
-            if not quality_res.ok:
+            if not quality_res.ok and (not status_res.ok or quality_res.error_code != "TIMEOUT"):
                 overall = escalate_status(overall, ProbeStatus.DEGRADED)
                 issues.append(f"/internal/market/data-quality failed: {quality_res.error_code}")
 

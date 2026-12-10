@@ -210,59 +210,83 @@ class CallAuctionProbe:
                 if sym.asset_class in {AssetClass.EQUITY_PROFITABLE, AssetClass.EQUITY_LOSS_POSSIBLE}
             ]
 
-            auction_results, quote_results = await asyncio.gather(
-                asyncio.gather(
-                    *(
-                        ctx.artifin_client.get_call_auction_rows(
-                            start_date=local_today,
-                            end_date=local_today,
-                            limit=50,
-                            subject_key=sym.symbol,
-                        )
-                        for sym in equity_symbols
-                    )
-                ),
-                asyncio.gather(
-                    *(
-                        ctx.artifin_client.get_quote(sym.symbol, market=mkt.value, realtime=True)
-                        for sym in equity_symbols
-                    )
-                ),
+            rows_res = await ctx.artifin_client.get_call_auction_rows(
+                limit=1000,
+                include_total=False,
             )
 
+            rows_by_symbol: dict[str, CallAuctionRowRaw] = {}
+            if rows_res.ok and rows_res.data:
+                for row in rows_res.data:
+                    if row.trade_date[:10] != local_today:
+                        continue
+                    existing = rows_by_symbol.get(row.symbol)
+                    if existing is None:
+                        rows_by_symbol[row.symbol] = row
+                        continue
+                    cur_is_open = (existing.auction_session or "").lower() == "opening"
+                    new_is_open = (row.auction_session or "").lower() == "opening"
+                    if new_is_open and not cur_is_open:
+                        rows_by_symbol[row.symbol] = row
+                    elif new_is_open == cur_is_open and (row.observed_at or row.source_event_time or "") >= (
+                        existing.observed_at or existing.source_event_time or ""
+                    ):
+                        rows_by_symbol[row.symbol] = row
+
+            matched_configured = [sym for sym in equity_symbols if sym.symbol in rows_by_symbol]
+            if matched_configured:
+                target_symbols = matched_configured
+            elif rows_res.ok and rows_by_symbol:
+                target_symbols = []
+                for sym_code in list(rows_by_symbol.keys())[:3]:
+                    row = rows_by_symbol[sym_code]
+                    prefix = "sh" if sym_code.endswith(".SH") else ("sz" if sym_code.endswith(".SZ") else None)
+                    t_code = f"{prefix}{sym_code.split('.')[0]}" if prefix else None
+                    target_symbols.append(
+                        SymbolConfig(
+                            symbol=sym_code,
+                            name=row.name or sym_code,
+                            asset_class=AssetClass.EQUITY_PROFITABLE,
+                            tencent_code=t_code,
+                        )
+                    )
+                missing_ref_map = {
+                    s.tencent_code: (s.symbol, mkt)
+                    for s in target_symbols
+                    if s.tencent_code and s.symbol not in ctx.ref_quotes_cache
+                }
+                if missing_ref_map:
+                    try:
+                        ctx.ref_quotes_cache.update(await ctx.ref_client.fetch_quotes(missing_ref_map))
+                    except httpx.HTTPError:
+                        pass
+            else:
+                target_symbols = equity_symbols
+
             can_verify_open = (local_now.hour * 60 + local_now.minute) >= (9 * 60 + 25)
+            quote_results = (
+                await asyncio.gather(
+                    *(
+                        ctx.artifin_client.get_quote(sym.symbol, market=mkt.value, realtime=True)
+                        for sym in target_symbols
+                    )
+                )
+                if can_verify_open
+                else []
+            )
             official_opens: dict[str, float | None] = {}
-            for sym, q_res in zip(equity_symbols, quote_results, strict=True):
+            for sym, q_res in zip(target_symbols, quote_results):
                 data: QuoteSnapshotRaw | None = q_res.data
                 is_today_quote = (
                     data is not None
                     and (not data.trade_date or data.trade_date[:10] == local_today)
                 )
                 official_opens[sym.symbol] = (
-                    data.open
-                    if (can_verify_open and q_res.ok and is_today_quote and data is not None)
-                    else None
+                    data.open if (q_res.ok and is_today_quote and data is not None) else None
                 )
 
-            rows_by_symbol: dict[str, CallAuctionRowRaw] = {}
-            fetch_errors: list[str] = []
-            max_latency = 0.0
-            for sym, a_res in zip(equity_symbols, auction_results, strict=True):
-                max_latency = max(max_latency, a_res.latency_ms)
-                if not a_res.ok:
-                    fetch_errors.append(
-                        f"{sym.symbol}: call_auction fetch failed: {a_res.error_code} ({a_res.error_message})"
-                    )
-                    continue
-                for row in a_res.data or []:
-                    existing = rows_by_symbol.get(row.symbol)
-                    if existing is None or (row.observed_at or row.source_event_time or "") >= (
-                        existing.observed_at or existing.source_event_time or ""
-                    ):
-                        rows_by_symbol[row.symbol] = row
-
             items: list[CallAuctionCheckItem] = []
-            for sym in equity_symbols:
+            for sym in target_symbols:
                 ref_quote = ctx.ref_quotes_cache.get(sym.symbol)
                 item = evaluate_call_auction(
                     sym,
@@ -277,9 +301,11 @@ class CallAuctionProbe:
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
             overall = ProbeStatus.OK
             issues: list[str] = []
-            if fetch_errors:
+            if not rows_res.ok:
                 overall = ProbeStatus.FAILED
-                issues.extend(fetch_errors)
+                issues.append(
+                    f"call_auction fetch failed: {rows_res.error_code} ({rows_res.error_message})"
+                )
             for item in items:
                 overall = escalate_status(overall, item.status)
                 for issue in item.issues:
@@ -292,7 +318,7 @@ class CallAuctionProbe:
                     probe_type=self.probe_type,
                     market=mkt,
                     status=overall,
-                    latency_ms=max_latency or elapsed_ms,
+                    latency_ms=rows_res.latency_ms or elapsed_ms,
                     summary=f"{mkt.value} call auction ({local_today}): {ok_count}/{len(items)} OK",
                     issues=issues,
                     is_demo=False,
