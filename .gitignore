@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+data/*.db
+data/*.db-shm
+data/*.db-wal
+frontend/node_modules/
+frontend/dist/
+src/artifin_monitor/static/
+todo.md
+.audit/
+worktrees/

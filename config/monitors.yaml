@@ -1,0 +1,123 @@
+# Pluggable monitor configuration for data.artifin.ai
+# Add new markets, symbols, or thresholds here without changing probe logic.
+
+thresholds:
+  quote_timeout_seconds: 8.0
+  quote_latency_warn_ms: 1500
+  quote_stale_seconds: 180
+  price_diff_pct_limit: 0.15
+  open_diff_pct_limit: 0.10
+  call_auction_diff_pct_limit: 0.10
+  daily_lookback_days: 30
+  daily_completeness_warn_pct: 98.0
+  pe_completeness_warn_pct: 95.0
+  alert_cooldown_minutes: 30
+  consecutive_failures_to_alert: 1
+
+markets:
+  CN:
+    name: "A股"
+    timezone: "Asia/Shanghai"
+    close_time: "15:00"
+    daily_sla_minutes: 90
+    call_auction_enabled: true
+    time_slots:
+      - id: "cn_call_auction"
+        label: "集合竞价"
+        window: "09:15-09:25"
+      - id: "cn_open"
+        label: "开盘定格"
+        window: "09:26-09:35"
+      - id: "cn_intraday"
+        label: "盘中连续"
+        window: "09:35-14:57"
+      - id: "cn_close"
+        label: "收盘核对"
+        window: "15:00-15:15"
+    symbols:
+      - symbol: "600519.SH"
+        name: "贵州茅台"
+        asset_class: "equity_profitable"
+        tencent_code: "sh600519"
+      - symbol: "000001.SZ"
+        name: "平安银行"
+        asset_class: "equity_profitable"
+        tencent_code: "sz000001"
+      - symbol: "300750.SZ"
+        name: "宁德时代"
+        asset_class: "equity_profitable"
+        tencent_code: "sz300750"
+      - symbol: "510300.SH"
+        name: "沪深300ETF"
+        asset_class: "etf"
+        tencent_code: "sh510300"
+      - symbol: "000300.SH"
+        name: "沪深300"
+        asset_class: "index"
+        tencent_code: "sh000300"
+
+  HK:
+    name: "港股"
+    timezone: "Asia/Shanghai"
+    close_time: "16:00"
+    daily_sla_minutes: 90
+    call_auction_enabled: false
+    time_slots:
+      - id: "hk_pre_open"
+        label: "开市前竞价"
+        window: "09:00-09:20"
+      - id: "hk_open"
+        label: "早盘开盘"
+        window: "09:30-09:40"
+      - id: "hk_intraday"
+        label: "盘中交易"
+        window: "09:40-15:55"
+      - id: "hk_close"
+        label: "收盘核对"
+        window: "16:00-16:20"
+    symbols:
+      - symbol: "00700.HK"
+        name: "腾讯控股"
+        asset_class: "equity_profitable"
+        tencent_code: "hk00700"
+      - symbol: "09988.HK"
+        name: "阿里巴巴-W"
+        asset_class: "equity_profitable"
+        tencent_code: "hk09988"
+      - symbol: "03690.HK"
+        name: "美团-W"
+        asset_class: "equity_loss_possible"
+        tencent_code: "hk03690"
+
+  US:
+    name: "美股"
+    timezone: "America/New_York"
+    close_time: "16:00"
+    daily_sla_minutes: 120
+    call_auction_enabled: false
+    time_slots:
+      - id: "us_pre_market"
+        label: "美股盘前"
+        window: "04:00-09:30 ET"
+      - id: "us_open"
+        label: "正式开盘"
+        window: "09:30-09:45 ET"
+      - id: "us_intraday"
+        label: "盘中交易"
+        window: "09:45-15:55 ET"
+      - id: "us_close"
+        label: "盘后核对"
+        window: "16:00-16:30 ET"
+    symbols:
+      - symbol: "AAPL"
+        name: "苹果"
+        asset_class: "equity_profitable"
+        tencent_code: "usAAPL"
+      - symbol: "NVDA"
+        name: "英伟达"
+        asset_class: "equity_profitable"
+        tencent_code: "usNVDA"
+      - symbol: "TSLA"
+        name: "特斯拉"
+        asset_class: "equity_loss_possible"
+        tencent_code: "usTSLA"
