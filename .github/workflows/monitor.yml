@@ -1,0 +1,63 @@
+name: Artifin Data Monitor CI & Scheduled Probe
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      market:
+        description: "Market filter (ALL, CN, HK, US)"
+        default: "ALL"
+  schedule:
+    # A-share post-close daily audit at 16:35 CST (08:35 UTC) Mon-Fri
+    - cron: "35 8 * * 1-5"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install --no-deps -e .
+      - name: Run pytest
+        run: pytest -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Typecheck and build H5 frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+  probe:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install --no-deps -e .
+      - name: Run probe sweep
+        env:
+          ARTI_DATA_API_KEY: ${{ secrets.ARTI_DATA_API_KEY }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          DASHBOARD_PUBLIC_URL: ${{ secrets.DASHBOARD_PUBLIC_URL }}
+        run: |
+          python -m artifin_monitor check --market "${{ inputs.market || 'ALL' }}" --json > probe-report.json
+      - name: Upload probe report
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-report
+          path: probe-report.json
