@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from datetime import timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -19,6 +19,7 @@ from artifin_monitor.models import (
     CallAuctionCheckItem,
     CallAuctionRowRaw,
     Market,
+    MarketConfig,
     ProbeRunRecord,
     ProbeStatus,
     ProbeType,
@@ -45,6 +46,22 @@ async def _ensure_ref_quotes(ctx: ProbeContext, markets: list[Market]) -> None:
         ctx.ref_quotes_cache.update(fetched)
     except httpx.HTTPError:
         return
+
+
+async def _get_open_dates_for_today(
+    ctx: ProbeContext,
+    market: Market,
+    market_cfg: MarketConfig,
+) -> set[str] | None:
+    if market in ctx.trade_calendar_cache:
+        return ctx.trade_calendar_cache[market]
+    local_today = ctx.now_utc.astimezone(ZoneInfo(market_cfg.timezone)).strftime("%Y-%m-%d")
+    cal_res = await ctx.artifin_client.get_trade_calendar(market.value, local_today, local_today)
+    if cal_res.ok and cal_res.data is not None:
+        dates = set(cal_res.data)
+        ctx.trade_calendar_cache[market] = dates
+        return dates
+    return None
 
 
 def _p95(values: list[float]) -> float:
@@ -74,7 +91,12 @@ class QuoteProbe:
             if market_cfg is None:
                 continue
 
-            slot_id, is_active = determine_time_slot(market_cfg, ctx.now_utc)
+            open_dates = await _get_open_dates_for_today(ctx, mkt, market_cfg)
+            slot_id, is_active = determine_time_slot(
+                market_cfg,
+                ctx.now_utc,
+                open_trade_dates=open_dates,
+            )
             start = time.perf_counter()
 
             async def _fetch_one(sym: SymbolConfig) -> QuoteCheckItem:
@@ -159,34 +181,80 @@ class CallAuctionProbe:
 
         for mkt in enabled_markets:
             market_cfg = ctx.config.markets[mkt]
-            local_today = ctx.now_utc.astimezone(ZoneInfo(market_cfg.timezone)).strftime("%Y-%m-%d")
-            start = time.perf_counter()
-            rows_res = await ctx.artifin_client.get_call_auction_rows(
-                start_date=local_today,
-                end_date=local_today,
-                limit=500,
-            )
+            local_now = ctx.now_utc.astimezone(ZoneInfo(market_cfg.timezone))
+            local_today = local_now.strftime("%Y-%m-%d")
+            open_dates = await _get_open_dates_for_today(ctx, mkt, market_cfg)
+            if (open_dates is not None and local_today not in open_dates) or (
+                open_dates is None and local_now.weekday() >= 5
+            ):
+                records.append(
+                    ProbeRunRecord(
+                        run_id=uuid.uuid4().hex[:12],
+                        probe_type=self.probe_type,
+                        market=mkt,
+                        status=ProbeStatus.OK,
+                        latency_ms=0.0,
+                        summary=f"{mkt.value} call auction ({local_today}): market closed",
+                        issues=[],
+                        is_demo=False,
+                        checked_at=checked_at,
+                        payload={"trade_date": local_today, "items": []},
+                    )
+                )
+                continue
 
+            start = time.perf_counter()
             equity_symbols = [
                 sym
                 for sym in market_cfg.symbols
                 if sym.asset_class in {AssetClass.EQUITY_PROFITABLE, AssetClass.EQUITY_LOSS_POSSIBLE}
             ]
 
-            quote_results = await asyncio.gather(
-                *(
-                    ctx.artifin_client.get_quote(sym.symbol, market=mkt.value, realtime=True)
-                    for sym in equity_symbols
-                )
+            auction_results, quote_results = await asyncio.gather(
+                asyncio.gather(
+                    *(
+                        ctx.artifin_client.get_call_auction_rows(
+                            start_date=local_today,
+                            end_date=local_today,
+                            limit=50,
+                            subject_key=sym.symbol,
+                        )
+                        for sym in equity_symbols
+                    )
+                ),
+                asyncio.gather(
+                    *(
+                        ctx.artifin_client.get_quote(sym.symbol, market=mkt.value, realtime=True)
+                        for sym in equity_symbols
+                    )
+                ),
             )
+
+            can_verify_open = (local_now.hour * 60 + local_now.minute) >= (9 * 60 + 25)
             official_opens: dict[str, float | None] = {}
             for sym, q_res in zip(equity_symbols, quote_results, strict=True):
                 data: QuoteSnapshotRaw | None = q_res.data
-                official_opens[sym.symbol] = data.open if (q_res.ok and data is not None) else None
+                is_today_quote = (
+                    data is not None
+                    and (not data.trade_date or data.trade_date[:10] == local_today)
+                )
+                official_opens[sym.symbol] = (
+                    data.open
+                    if (can_verify_open and q_res.ok and is_today_quote and data is not None)
+                    else None
+                )
 
             rows_by_symbol: dict[str, CallAuctionRowRaw] = {}
-            if rows_res.ok and rows_res.data:
-                for row in rows_res.data:
+            fetch_errors: list[str] = []
+            max_latency = 0.0
+            for sym, a_res in zip(equity_symbols, auction_results, strict=True):
+                max_latency = max(max_latency, a_res.latency_ms)
+                if not a_res.ok:
+                    fetch_errors.append(
+                        f"{sym.symbol}: call_auction fetch failed: {a_res.error_code} ({a_res.error_message})"
+                    )
+                    continue
+                for row in a_res.data or []:
                     existing = rows_by_symbol.get(row.symbol)
                     if existing is None or (row.observed_at or row.source_event_time or "") >= (
                         existing.observed_at or existing.source_event_time or ""
@@ -201,7 +269,7 @@ class CallAuctionProbe:
                     local_today,
                     rows_by_symbol.get(sym.symbol),
                     official_opens.get(sym.symbol),
-                    ref_quote.open if ref_quote else None,
+                    ref_quote.open if (can_verify_open and ref_quote) else None,
                     ctx.config.thresholds,
                 )
                 items.append(item)
@@ -209,11 +277,9 @@ class CallAuctionProbe:
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
             overall = ProbeStatus.OK
             issues: list[str] = []
-            if not rows_res.ok:
+            if fetch_errors:
                 overall = ProbeStatus.FAILED
-                issues.append(
-                    f"call_auction fetch failed: {rows_res.error_code} ({rows_res.error_message})"
-                )
+                issues.extend(fetch_errors)
             for item in items:
                 overall = escalate_status(overall, item.status)
                 for issue in item.issues:
@@ -226,7 +292,7 @@ class CallAuctionProbe:
                     probe_type=self.probe_type,
                     market=mkt,
                     status=overall,
-                    latency_ms=rows_res.latency_ms or elapsed_ms,
+                    latency_ms=max_latency or elapsed_ms,
                     summary=f"{mkt.value} call auction ({local_today}): {ok_count}/{len(items)} OK",
                     issues=issues,
                     is_demo=False,

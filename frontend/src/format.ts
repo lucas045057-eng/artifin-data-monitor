@@ -160,10 +160,21 @@ export function formatDateShort(dateStr: string): string {
   return dateStr;
 }
 
+export function formatLocalUtcOffset(date = new Date()): string {
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absMins = Math.abs(offsetMinutes);
+  const hours = Math.floor(absMins / 60);
+  const mins = absMins % 60;
+  return mins === 0
+    ? `UTC${sign}${hours}`
+    : `UTC${sign}${hours}:${String(mins).padStart(2, "0")}`;
+}
+
 export function diffSeverity(diffPct: number | null, limitPct: number): "ok" | "degraded" | "failed" {
   if (diffPct === null || !Number.isFinite(diffPct)) return "ok";
   const abs = Math.abs(diffPct);
-  if (abs >= limitPct * 2) return "failed";
+  if (abs > limitPct * 2) return "failed";
   if (abs > limitPct) return "degraded";
   return "ok";
 }

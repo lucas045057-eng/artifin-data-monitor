@@ -4,7 +4,7 @@ services:
     container_name: artifin-data-monitor
     restart: unless-stopped
     ports:
-      - "${PORT:-8000}:8000"
+      - "${PORT:-8000}:${PORT:-8000}"
     env_file:
       - .env
     volumes:

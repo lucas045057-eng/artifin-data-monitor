@@ -189,9 +189,11 @@ async def build_demo_hybrid_bundle(
 
         if ProbeType.QUOTE in target_probes:
             slot_id, is_active = determine_time_slot(market_cfg, now_utc)
-            effective_slot = slot_id if slot_id != "off_hours" else (
-                market_cfg.time_slots[2].id if len(market_cfg.time_slots) > 2 else "intraday"
+            fallback_slot = next(
+                (s.id for s in market_cfg.time_slots if "intraday" in s.id),
+                market_cfg.time_slots[0].id if market_cfg.time_slots else "intraday",
             )
+            effective_slot = slot_id if slot_id != "off_hours" else fallback_slot
             quote_items: list[QuoteCheckItem] = []
             for idx, sym in enumerate(market_cfg.symbols):
                 price, open_p, prev_close, _ = _anchor_price(sym.symbol, ref_quotes)
@@ -200,7 +202,7 @@ async def build_demo_hybrid_bundle(
 
                 if simulated_delayed:
                     sim_price = round(price * 0.9981, 3)
-                    price_diff = round(abs(sim_price - price) / price * 100.0, 4)
+                    price_diff = round((sim_price - price) / price * 100.0, 4)
                     q_item = QuoteCheckItem(
                         symbol=sym.symbol,
                         name=sym.name,
@@ -227,14 +229,14 @@ async def build_demo_hybrid_bundle(
                         issues=[
                             f"silent degradation: quote_type=delayed during {effective_slot}",
                             "fallback active: upstream_realtime_timeout_fallback",
-                            f"price diff vs tencent {price_diff:.3f}% > {config.thresholds.price_diff_pct_limit:.2f}%",
+                            f"price diff vs tencent {price_diff:+.3f}% (|{abs(price_diff):.3f}%| > {config.thresholds.price_diff_pct_limit:.2f}%)",
                         ],
                         checked_at=checked_at,
                     )
                 else:
                     drift = 1.0 + (0.0001 * ((idx % 3) - 1))
                     sim_price = round(price * drift, 3)
-                    price_diff = round(abs(sim_price - price) / price * 100.0, 4) if price > 0 else 0.0
+                    price_diff = round((sim_price - price) / price * 100.0, 4) if price > 0 else 0.0
                     q_item = QuoteCheckItem(
                         symbol=sym.symbol,
                         name=sym.name,

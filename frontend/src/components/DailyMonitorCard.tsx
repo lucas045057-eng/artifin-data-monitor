@@ -90,8 +90,10 @@ function TimelinessSvgChart({
     if (ordered.length === 1) return padLeft + plotW / 2;
     return padLeft + (idx / (ordered.length - 1)) * plotW;
   };
-  const yAt = (minutes: number): number =>
-    padTop + plotH - (Math.min(minutes, yMax) / yMax) * plotH;
+  const yAt = (minutes: number): number => {
+    const clamped = Math.max(0, Math.min(minutes, yMax));
+    return padTop + plotH - (clamped / yMax) * plotH;
+  };
 
   const yTicks = [0, Math.round(yMax / 2), yMax];
   const slaY = yAt(sla);

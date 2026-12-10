@@ -26,6 +26,7 @@ class AppSettings(BaseSettings):
     enable_scheduler: bool = Field(default=True)
     alert_cooldown_minutes: int = Field(default=30)
     consecutive_failures_to_alert: int = Field(default=1)
+    admin_api_token: str = Field(default="")
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8000)
 
@@ -41,12 +42,17 @@ class AppSettings(BaseSettings):
 def load_monitor_config(path: str | Path) -> MonitorConfig:
     config_path = Path(path)
     if not config_path.is_absolute():
-        candidate = Path.cwd() / config_path
-        if candidate.exists():
-            config_path = candidate
+        candidates = (
+            Path.cwd() / config_path,
+            Path("/app") / config_path,
+            Path(__file__).resolve().parents[2] / config_path,
+        )
+        for candidate in candidates:
+            if candidate.exists():
+                config_path = candidate
+                break
         else:
-            repo_root = Path(__file__).resolve().parents[2]
-            config_path = repo_root / config_path
+            config_path = candidates[-1]
     with config_path.open("r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
     return MonitorConfig.model_validate(raw)

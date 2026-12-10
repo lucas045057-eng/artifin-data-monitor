@@ -8,7 +8,13 @@ on:
     inputs:
       market:
         description: "Market filter (ALL, CN, HK, US)"
+        type: choice
         default: "ALL"
+        options:
+          - ALL
+          - CN
+          - HK
+          - US
   schedule:
     # A-share post-close daily audit at 16:35 CST (08:35 UTC) Mon-Fri
     - cron: "35 8 * * 1-5"
@@ -54,8 +60,9 @@ jobs:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
           DASHBOARD_PUBLIC_URL: ${{ secrets.DASHBOARD_PUBLIC_URL }}
+          INPUT_MARKET: ${{ inputs.market || 'ALL' }}
         run: |
-          python -m artifin_monitor check --market "${{ inputs.market || 'ALL' }}" --json > probe-report.json
+          python -m artifin_monitor check --market "$INPUT_MARKET" --json > probe-report.json
       - name: Upload probe report
         uses: actions/upload-artifact@v4
         with:

@@ -36,6 +36,7 @@ class ProbeContext:
     now_utc: datetime
     store: TimelinessStoreProtocol | None = None
     ref_quotes_cache: dict[str, ReferenceQuote] = field(default_factory=dict)
+    trade_calendar_cache: dict[Market, set[str]] = field(default_factory=dict)
 
 
 class BaseProbe(Protocol):

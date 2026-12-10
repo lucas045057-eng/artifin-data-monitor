@@ -10,6 +10,7 @@ import type { AlertRecord, TestFeishuResponse } from "../types";
 
 interface AlertHistoryCardProps {
   alerts: AlertRecord[];
+  activeAlerts: number;
   feishuConfigured: boolean;
   onPreviewCard: (title: string, payload: Record<string, unknown>) => void;
 }
@@ -22,12 +23,11 @@ type TestActionState =
 
 export function AlertHistoryCard({
   alerts,
+  activeAlerts,
   feishuConfigured,
   onPreviewCard,
 }: AlertHistoryCardProps) {
   const [testState, setTestState] = useState<TestActionState>({ kind: "idle" });
-
-  const firingCount = alerts.filter((a) => a.status === "firing").length;
 
   async function handleTestFeishu() {
     setTestState({ kind: "submitting" });
@@ -51,9 +51,9 @@ export function AlertHistoryCard({
         <div>
           <h3 id="alert-section-title" className="panel-title">
             告警历史与飞书推送
-            {firingCount > 0 && (
+            {activeAlerts > 0 && (
               <span className="count-badge badge-danger mono num">
-                {firingCount} 活跃
+                {activeAlerts} 活跃
               </span>
             )}
           </h3>
@@ -139,7 +139,7 @@ export function AlertHistoryCard({
                           alert.status === "firing" ? "tag-failed" : "tag-ok"
                         }`}
                       >
-                        {alert.status === "firing" ? "告警中" : "已恢复"}
+                        {alert.status === "firing" ? "触发" : "恢复"}
                       </span>
                       <span className="tag tag-neutral">
                         {PROBE_TYPE_LABEL[alert.probe_type]}

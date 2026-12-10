@@ -31,8 +31,9 @@ def _cn_market_cfg() -> MarketConfig:
         call_auction_enabled=True,
         time_slots=[
             TimeSlotConfig(id="cn_call_auction", label="集合竞价", window="09:15-09:25"),
-            TimeSlotConfig(id="cn_open", label="开盘定格", window="09:26-09:35"),
-            TimeSlotConfig(id="cn_intraday", label="盘中连续", window="09:35-14:57"),
+            TimeSlotConfig(id="cn_open", label="开盘定格", window="09:25-09:35"),
+            TimeSlotConfig(id="cn_intraday_am", label="上午盘中", window="09:35-11:30"),
+            TimeSlotConfig(id="cn_intraday_pm", label="下午盘中", window="13:00-14:57"),
             TimeSlotConfig(id="cn_close", label="收盘核对", window="15:00-15:15"),
         ],
     )
@@ -76,9 +77,20 @@ def test_determine_time_slot_cn_windows_and_weekend() -> None:
     )
     # 10:30 CST == 02:30 UTC
     assert determine_time_slot(cfg, datetime(2026, 12, 10, 2, 30, tzinfo=timezone.utc)) == (
-        "cn_intraday",
+        "cn_intraday_am",
         True,
     )
+    # Lunch break 12:15 CST == 04:15 UTC -> off_hours (no false active alarms)
+    assert determine_time_slot(cfg, datetime(2026, 12, 10, 4, 15, tzinfo=timezone.utc)) == (
+        "off_hours",
+        False,
+    )
+    # Weekday holiday via trade calendar -> off_hours
+    assert determine_time_slot(
+        cfg,
+        datetime(2026, 12, 10, 2, 30, tzinfo=timezone.utc),
+        open_trade_dates={"2026-12-09"},
+    ) == ("off_hours", False)
     # 15:05 CST == 07:05 UTC (post-close check slot is not an active trading session)
     assert determine_time_slot(cfg, datetime(2026, 12, 10, 7, 5, tzinfo=timezone.utc)) == (
         "cn_close",
@@ -93,6 +105,11 @@ def test_determine_time_slot_cn_windows_and_weekend() -> None:
 
 def test_determine_time_slot_us_est_and_edt() -> None:
     cfg = _us_market_cfg()
+    # Exact boundary 09:30 ET == 14:30 UTC must classify as us_open, not us_pre_market
+    assert determine_time_slot(cfg, datetime(2026, 12, 10, 14, 30, tzinfo=timezone.utc)) == (
+        "us_open",
+        True,
+    )
     # Winter EST (UTC-5): 2026-12-10 09:35 ET == 14:35 UTC
     assert determine_time_slot(cfg, datetime(2026, 12, 10, 14, 35, tzinfo=timezone.utc)) == (
         "us_open",
@@ -294,6 +311,32 @@ def test_evaluate_quote_sample_latency_missing_open_and_diff_thresholds() -> Non
         now_utc=now,
     )
     assert severe_diff.status == ProbeStatus.FAILED
+
+    # Negative price diff (-0.20% below reference) preserves sign and marks DEGRADED
+    neg_diff = evaluate_quote_sample(
+        _symbol(),
+        Market.CN,
+        FetchResult[QuoteSnapshotRaw](
+            ok=True,
+            status_code=200,
+            latency_ms=150.0,
+            data=QuoteSnapshotRaw(
+                symbol="600519.SH",
+                price=998.0,
+                open=1000.0,
+                quote_type="realtime",
+                as_of="2026-12-10T10:29:50+08:00",
+            ),
+        ),
+        ref,
+        thresholds,
+        time_slot="cn_intraday_am",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert neg_diff.status == ProbeStatus.DEGRADED
+    assert neg_diff.price_diff_pct == -0.2
+    assert any("-0.200%" in msg for msg in neg_diff.issues)
 
     # Missing open during active regular session -> FAILED
     missing_open = evaluate_quote_sample(

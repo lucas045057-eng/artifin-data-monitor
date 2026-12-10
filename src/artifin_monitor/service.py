@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from artifin_monitor.alerts.feishu import FeishuNotifier, FeishuSendResult, build_feishu_card
 from artifin_monitor.alerts.state_machine import AlertState, AlertStateMachine
@@ -86,9 +88,27 @@ class MonitorService:
             timeout=self.config.thresholds.quote_timeout_seconds,
         )
 
+        cooldown_overridden = (
+            "alert_cooldown_minutes" in settings.model_fields_set
+            or "ALERT_COOLDOWN_MINUTES" in os.environ
+        )
+        failures_overridden = (
+            "consecutive_failures_to_alert" in settings.model_fields_set
+            or "CONSECUTIVE_FAILURES_TO_ALERT" in os.environ
+        )
+        cooldown_minutes = (
+            settings.alert_cooldown_minutes
+            if cooldown_overridden
+            else self.config.thresholds.alert_cooldown_minutes
+        )
+        consecutive_failures = (
+            settings.consecutive_failures_to_alert
+            if failures_overridden
+            else self.config.thresholds.consecutive_failures_to_alert
+        )
         self.state_machine = AlertStateMachine(
-            cooldown_minutes=settings.alert_cooldown_minutes,
-            consecutive_failures_to_alert=settings.consecutive_failures_to_alert,
+            cooldown_minutes=cooldown_minutes,
+            consecutive_failures_to_alert=consecutive_failures,
         )
         self._run_lock = asyncio.Lock()
 
@@ -101,6 +121,12 @@ class MonitorService:
             self.store.close()
 
     async def ensure_initial_data(self) -> None:
+        self.store.prune_old_runs(keep_days=60)
+        if self.settings.has_api_key:
+            self.store.clear_demo_state()
+            if not self.store.has_any_runs(is_demo=False):
+                await self.run_probes()
+            return
         if not self.store.has_any_runs():
             await self.run_probes()
 
@@ -148,10 +174,12 @@ class MonitorService:
                                 last_alerted_at=alert.created_at,
                                 last_status=ProbeStatus.DEGRADED,
                                 updated_at=alert.created_at,
-                            )
+                            ),
+                            is_demo=True,
                         )
                 return runs
 
+            self.store.clear_demo_state()
             ctx = ProbeContext(
                 artifin_client=self.artifin_client,
                 ref_client=self.ref_client,
@@ -186,9 +214,8 @@ class MonitorService:
             status=run.status,
             now_utc=now_utc,
         )
-        self.store.upsert_alert_state(decision.next_state)
-
         if not decision.should_notify or decision.severity is None or decision.alert_status is None:
+            self.store.upsert_alert_state(decision.next_state, is_demo=run.is_demo)
             return
 
         if decision.severity == AlertSeverity.RECOVERY:
@@ -213,6 +240,19 @@ class MonitorService:
             is_demo=run.is_demo,
         )
         send_res = await self.notifier.send_card(card)
+        if send_res.sent or not self.notifier.is_configured:
+            self.store.upsert_alert_state(decision.next_state, is_demo=run.is_demo)
+        else:
+            retry_state = AlertState(
+                alert_key=alert_key,
+                phase=current.phase if current else "ok",
+                severity=current.severity if current else None,
+                consecutive_failures=decision.next_state.consecutive_failures,
+                last_alerted_at=current.last_alerted_at if current else None,
+                last_status=decision.next_state.last_status,
+                updated_at=decision.next_state.updated_at,
+            )
+            self.store.upsert_alert_state(retry_state, is_demo=run.is_demo)
         self.store.save_alert_record(
             AlertRecord(
                 id=uuid.uuid4().hex[:12],
@@ -237,19 +277,42 @@ class MonitorService:
         latest_runs: dict[tuple[ProbeType, Market | None], ProbeRunRecord],
     ) -> list[TimeSlotSummary]:
         summaries: list[TimeSlotSummary] = []
+        demo_filter: bool | None = False if self.settings.has_api_key else None
         for mkt in selected_markets:
             market_cfg = self.config.markets.get(mkt)
             if market_cfg is None:
                 continue
 
+            tz = ZoneInfo(market_cfg.timezone)
             recent = self.store.list_recent_probe_runs(
                 limit=80,
                 probe_type=ProbeType.QUOTE,
                 market=mkt,
+                is_demo=demo_filter,
             )
+            latest_date: str | None = None
+            if recent:
+                try:
+                    latest_date = datetime.fromisoformat(
+                        recent[0].checked_at.replace("Z", "+00:00")
+                    ).astimezone(tz).strftime("%Y-%m-%d")
+                except ValueError:
+                    latest_date = recent[0].checked_at[:10]
+
             by_slot: dict[str, list[QuoteCheckItem]] = {}
+            latest_items_by_slot: dict[str, list[QuoteCheckItem]] = {}
             latest_ts_by_slot: dict[str, str] = {}
             for run in recent:
+                if latest_date is not None:
+                    try:
+                        run_date = datetime.fromisoformat(
+                            run.checked_at.replace("Z", "+00:00")
+                        ).astimezone(tz).strftime("%Y-%m-%d")
+                    except ValueError:
+                        run_date = run.checked_at[:10]
+                    if run_date != latest_date:
+                        continue
+
                 slot_id = str(run.payload.get("slot_id") or "")
                 raw_items = run.payload.get("items") or []
                 parsed_items = [QuoteCheckItem.model_validate(item) for item in raw_items]
@@ -259,17 +322,13 @@ class MonitorService:
                 by_slot.setdefault(target_slot, []).extend(parsed_items)
                 if target_slot not in latest_ts_by_slot:
                     latest_ts_by_slot[target_slot] = run.checked_at
+                    latest_items_by_slot[target_slot] = parsed_items
 
             fallback_run = latest_runs.get((ProbeType.QUOTE, mkt))
-            fallback_items = (
-                [QuoteCheckItem.model_validate(i) for i in (fallback_run.payload.get("items") or [])]
-                if fallback_run
-                else []
-            )
             fallback_ts = fallback_run.checked_at if fallback_run else datetime.now(timezone.utc).isoformat()
 
             for slot_cfg in market_cfg.time_slots:
-                slot_items = by_slot.get(slot_cfg.id) or fallback_items
+                slot_items = by_slot.get(slot_cfg.id) or []
                 checked_ts = latest_ts_by_slot.get(slot_cfg.id, fallback_ts)
                 if not slot_items:
                     summaries.append(
@@ -290,14 +349,12 @@ class MonitorService:
 
                 avail = sum(1 for item in slot_items if item.status != ProbeStatus.FAILED)
                 degraded = sum(1 for item in slot_items if item.status == ProbeStatus.DEGRADED)
-                failed = sum(1 for item in slot_items if item.status == ProbeStatus.FAILED)
                 latencies = [item.latency_ms for item in slot_items if item.latency_ms is not None]
 
+                latest_items = latest_items_by_slot.get(slot_cfg.id, slot_items)
                 slot_status = ProbeStatus.OK
-                if failed > 0:
-                    slot_status = ProbeStatus.FAILED
-                elif degraded > 0:
-                    slot_status = ProbeStatus.DEGRADED
+                for item in latest_items:
+                    slot_status = escalate_status(slot_status, item.status)
 
                 summaries.append(
                     TimeSlotSummary(
@@ -317,7 +374,9 @@ class MonitorService:
 
     def get_dashboard_snapshot(self, market_filter: Market | None = None) -> DashboardSnapshot:
         now_iso = datetime.now(timezone.utc).isoformat()
-        latest = self.store.get_latest_probe_runs()
+        latest = self.store.get_latest_probe_runs(
+            is_demo=False if self.settings.has_api_key else None
+        )
         configured_markets = list(self.config.markets.keys())
         selected_markets = [market_filter] if market_filter is not None else configured_markets
 
@@ -431,11 +490,15 @@ class MonitorService:
                 overall_status = escalate_status(overall_status, ds.status)
 
         any_demo = any(r.is_demo for r in latest.values()) if latest else not self.settings.has_api_key
-        mode: Literal["live", "demo"] = "live" if (self.settings.has_api_key and not any_demo) else "demo"
+        mode: Literal["live", "demo"] = "live" if self.settings.has_api_key else "demo"
         mode_reason = (
             "Live mode: ARTI_DATA_API_KEY configured; probing data.artifin.ai and Tencent benchmark."
             if mode == "live"
-            else "Demo+Live hybrid: ARTI_DATA_API_KEY not set; live /healthz and Tencent benchmark anchor simulated probes."
+            else (
+                "Demo+Live hybrid: ARTI_DATA_API_KEY not set; live /healthz and Tencent benchmark anchor simulated probes."
+                if any_demo
+                else "Demo mode active."
+            )
         )
 
         return DashboardSnapshot(
@@ -503,8 +566,9 @@ class MonitorService:
             "feishu_secret_configured": bool(self.settings.feishu_webhook_secret.strip()),
             "dashboard_public_url": self.settings.dashboard_public_url,
             "enable_scheduler": self.settings.enable_scheduler,
-            "alert_cooldown_minutes": self.settings.alert_cooldown_minutes,
-            "consecutive_failures_to_alert": self.settings.consecutive_failures_to_alert,
+            "alert_cooldown_minutes": self.state_machine.cooldown_minutes,
+            "consecutive_failures_to_alert": self.state_machine.consecutive_failures_to_alert,
+            "admin_token_configured": bool(self.settings.admin_api_token.strip()),
             "thresholds": self.config.thresholds.model_dump(),
             "markets": {
                 mkt.value: cfg.model_dump() for mkt, cfg in self.config.markets.items()

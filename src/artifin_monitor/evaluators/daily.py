@@ -283,6 +283,7 @@ def evaluate_daily_timeliness(
     t2_final_at: datetime | str | None = None,
     ingested_at: datetime | str | None = None,
     now_utc: datetime | None = None,
+    bar_final_present: bool = False,
 ) -> DailyTimelinessPoint:
     """Compute T1 provisional and T2 final landing delays relative to market close time."""
     tz = ZoneInfo(market_cfg.timezone)
@@ -322,6 +323,9 @@ def evaluate_daily_timeliness(
         else:
             status = ProbeStatus.FAILED
             note = f"final severely late: {t2_minutes:.1f}m > {sla * 1.5:.0f}m"
+    elif bar_final_present:
+        status = ProbeStatus.OK
+        note = "final landed (ingested_at unavailable)"
     elif now_utc is not None:
         utc_now = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
         elapsed_min = round((utc_now - close_utc).total_seconds() / 60.0, 1)

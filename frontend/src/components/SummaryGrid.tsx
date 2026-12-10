@@ -4,9 +4,14 @@ import type { DashboardSummary } from "../types";
 interface SummaryGridProps {
   summary: DashboardSummary;
   feishuConfigured: boolean;
+  slaMinutes?: number;
 }
 
-export function SummaryGrid({ summary, feishuConfigured }: SummaryGridProps) {
+export function SummaryGrid({
+  summary,
+  feishuConfigured,
+  slaMinutes = 90,
+}: SummaryGridProps) {
   const availTone =
     summary.failed_checks > 0 || summary.availability_pct < 95
       ? "failed"
@@ -24,9 +29,9 @@ export function SummaryGrid({ summary, feishuConfigured }: SummaryGridProps) {
   const t2Tone =
     summary.latest_t2_minutes === null
       ? "neutral"
-      : summary.latest_t2_minutes > 120
+      : summary.latest_t2_minutes > slaMinutes * 1.5
         ? "failed"
-        : summary.latest_t2_minutes > 90
+        : summary.latest_t2_minutes > slaMinutes
           ? "degraded"
           : "ok";
 

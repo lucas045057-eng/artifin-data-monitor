@@ -7,7 +7,12 @@ import { HeaderBar } from "./components/HeaderBar";
 import { PlatformStatusCard } from "./components/PlatformStatusCard";
 import { QuoteMonitorCard } from "./components/QuoteMonitorCard";
 import { SummaryGrid } from "./components/SummaryGrid";
-import { STATUS_LABEL, formatLatency, formatTimeOnly } from "./format";
+import {
+  STATUS_LABEL,
+  formatLatency,
+  formatLocalUtcOffset,
+  formatTimeOnly,
+} from "./format";
 import type { DashboardLoadState, MarketFilter, ThemeMode } from "./types";
 
 const THEME_STORAGE_KEY = "arti-monitor-theme";
@@ -39,6 +44,11 @@ export function App() {
     null
   );
   const noticeTimerRef = useRef<number | null>(null);
+  const selectedMarketRef = useRef<MarketFilter>(selectedMarket);
+
+  useEffect(() => {
+    selectedMarketRef.current = selectedMarket;
+  }, [selectedMarket]);
 
   useEffect(() => {
     return () => {
@@ -98,16 +108,21 @@ export function App() {
 
   async function handleRunProbes() {
     if (isProbing) return;
+    const requestedMarket = selectedMarket;
     setIsProbing(true);
     setProbeNotice(null);
     try {
-      const res = await runProbes(selectedMarket);
-      setLoadState({
-        kind: "ready",
-        snapshot: res.snapshot,
-        refreshing: false,
-        refreshError: null,
-      });
+      const res = await runProbes(requestedMarket);
+      if (selectedMarketRef.current === requestedMarket) {
+        setLoadState({
+          kind: "ready",
+          snapshot: res.snapshot,
+          refreshing: false,
+          refreshError: null,
+        });
+      } else {
+        void loadSnapshot(selectedMarketRef.current);
+      }
       setProbeNotice(
         `已完成 ${res.runs.length} 项探针复测 (${res.mode === "live" ? "LIVE" : "DEMO"})`
       );
@@ -131,6 +146,10 @@ export function App() {
   const overallStatus = snapshot?.overall_status ?? "ok";
   const isDemo = snapshot?.mode === "demo";
   const showDemoBanner = Boolean(isDemo && snapshot && !demoBannerDismissed);
+  const activeSlaMinutes =
+    snapshot && snapshot.daily_timeliness.length > 0
+      ? snapshot.daily_timeliness[snapshot.daily_timeliness.length - 1]?.sla_minutes ?? 90
+      : 90;
 
   return (
     <div className="app-root">
@@ -183,7 +202,7 @@ export function App() {
               />
               {snapshot ? (
                 <span>
-                  数据更新于 {formatTimeOnly(snapshot.generated_at)} (UTC+8)
+                  数据更新于 {formatTimeOnly(snapshot.generated_at)} ({formatLocalUtcOffset()})
                   {" · "}
                   <span
                     className={`mono ${snapshot.healthz_ok ? "text-ok" : "text-failed"}`}
@@ -283,6 +302,7 @@ export function App() {
             <SummaryGrid
               summary={loadState.snapshot.summary}
               feishuConfigured={loadState.snapshot.feishu_configured}
+              slaMinutes={activeSlaMinutes}
             />
 
             <div className="editorial-section">
@@ -332,6 +352,7 @@ export function App() {
 
                 <AlertHistoryCard
                   alerts={loadState.snapshot.alerts}
+                  activeAlerts={loadState.snapshot.summary.active_alerts}
                   feishuConfigured={loadState.snapshot.feishu_configured}
                   onPreviewCard={(title, payload) =>
                     setModalPreview({ title, payload })

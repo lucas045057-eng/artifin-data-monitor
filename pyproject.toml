@@ -16,6 +16,7 @@ dependencies = [
     "pydantic-settings>=2.6.0",
     "pyyaml>=6.0.2",
     "apscheduler>=3.10.4",
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]
@@ -27,8 +28,14 @@ dev = [
 [project.scripts]
 artifin-monitor = "artifin_monitor.cli:main"
 
+[tool.setuptools]
+include-package-data = true
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+artifin_monitor = ["static/*", "static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

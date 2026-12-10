@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import hmac
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -100,6 +102,24 @@ def create_app(
     def _svc() -> MonitorService:
         return app.state.service
 
+    def _verify_mutation_request(request: Request) -> None:
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            raise HTTPException(
+                status_code=415,
+                detail="Content-Type must be application/json",
+            )
+        expected_token = app_settings.admin_api_token.strip()
+        if not expected_token:
+            return
+        supplied = request.headers.get("x-admin-token", "").strip()
+        if not supplied:
+            auth_header = request.headers.get("authorization", "").strip()
+            if auth_header.lower().startswith("bearer "):
+                supplied = auth_header[7:].strip()
+        if not supplied or not hmac.compare_digest(supplied, expected_token):
+            raise HTTPException(status_code=401, detail="Invalid or missing admin token")
+
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         svc = _svc()
@@ -114,18 +134,19 @@ def create_app(
     @app.get("/api/dashboard", response_model=DashboardSnapshot)
     async def get_dashboard(market: str = Query(default="ALL")) -> DashboardSnapshot:
         mkt = _parse_market_param(market)
-        return _svc().get_dashboard_snapshot(market_filter=mkt)
+        return await asyncio.to_thread(_svc().get_dashboard_snapshot, mkt)
 
     @app.post("/api/probes/run")
     async def run_probes(
         request: RunProbesRequest | None = Body(default=None),
+        _: None = Depends(_verify_mutation_request),
     ) -> dict[str, Any]:
         req = request or RunProbesRequest()
         mkt = _parse_market_param(req.market)
         probe = _parse_probe_param(req.probe_type)
         svc = _svc()
         runs = await svc.run_probes(probe_type=probe or "all", market=mkt)
-        snapshot = svc.get_dashboard_snapshot(market_filter=mkt)
+        snapshot = await asyncio.to_thread(svc.get_dashboard_snapshot, mkt)
         return {
             "ok": True,
             "mode": snapshot.mode,
@@ -141,28 +162,37 @@ def create_app(
     ) -> dict[str, Any]:
         mkt = _parse_market_param(market)
         svc = _svc()
-        items = svc.store.list_alerts(limit=limit, market=mkt)
+        items, active_count = await asyncio.to_thread(
+            lambda: (
+                svc.store.list_alerts(limit=limit, market=mkt),
+                svc.store.count_active_alerts(market=mkt),
+            )
+        )
         return {
             "items": [item.model_dump() for item in items],
-            "active_count": svc.store.count_active_alerts(market=mkt),
+            "active_count": active_count,
         }
 
     @app.post("/api/alerts/test-feishu", response_model=TestFeishuApiResponse)
     async def test_feishu(
         request: TestFeishuRequest | None = Body(default=None),
+        _: None = Depends(_verify_mutation_request),
     ) -> TestFeishuApiResponse:
         req = request or TestFeishuRequest()
         result: FeishuSendResult = await _svc().send_test_feishu(dry_run=req.dry_run)
         is_expected_dry_run = result.dry_run and (
             result.error is None or "dry-run" in result.error.lower()
         )
+        sanitized_payload = {
+            k: v for k, v in result.payload.items() if k not in {"sign", "timestamp"}
+        }
         return TestFeishuApiResponse(
             ok=result.error is None or is_expected_dry_run,
             sent=result.sent,
             dry_run=result.dry_run,
             status_code=result.status_code,
             error=None if is_expected_dry_run else result.error,
-            card_payload=result.payload,
+            card_payload=sanitized_payload,
         )
 
     @app.get("/api/config")
@@ -180,7 +210,7 @@ def create_app(
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def serve_spa(full_path: str) -> FileResponse:
-            if full_path.startswith(("api/", "api")) or full_path == "healthz":
+            if full_path == "api" or full_path.startswith("api/") or full_path == "healthz":
                 raise HTTPException(status_code=404, detail="Not found")
             if full_path:
                 candidate = (static_root / full_path).resolve()

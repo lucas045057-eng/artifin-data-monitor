@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS alert_states (
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     last_alerted_at TEXT,
     last_status TEXT NOT NULL,
+    is_demo INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 
@@ -78,7 +79,29 @@ CREATE TABLE IF NOT EXISTS timeliness_tracker (
 """
 
 
+def _parse_utc(raw: str | None) -> datetime | None:
+    if not raw or not raw.strip():
+        return None
+    cleaned = raw.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _earliest_ts(existing: str | None, candidate: str | None) -> str | None:
+    existing_dt = _parse_utc(existing)
+    candidate_dt = _parse_utc(candidate)
+    if existing_dt is not None and candidate_dt is not None:
+        earlier = existing_dt if existing_dt <= candidate_dt else candidate_dt
+        return earlier.isoformat()
+    if existing_dt is not None:
+        return existing_dt.isoformat()
+    if candidate_dt is not None:
+        return candidate_dt.isoformat()
     if existing and candidate:
         return existing if existing <= candidate else candidate
     return existing or candidate
@@ -100,16 +123,51 @@ class MonitorStore:
                 self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(_SCHEMA_SQL)
+            cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(alert_states)").fetchall()
+            }
+            if "is_demo" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE alert_states ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0"
+                )
             self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
-    def has_any_runs(self) -> bool:
+    def has_any_runs(self, *, is_demo: bool | None = None) -> bool:
         with self._lock:
-            row = self._conn.execute("SELECT 1 FROM probe_runs LIMIT 1").fetchone()
+            if is_demo is None:
+                row = self._conn.execute("SELECT 1 FROM probe_runs LIMIT 1").fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT 1 FROM probe_runs WHERE is_demo = ? LIMIT 1",
+                    (1 if is_demo else 0,),
+                ).fetchone()
             return row is not None
+
+    def clear_demo_state(self) -> None:
+        with self._lock:
+            has_live_runs = (
+                self._conn.execute("SELECT 1 FROM probe_runs WHERE is_demo = 0 LIMIT 1").fetchone()
+                is not None
+            )
+            self._conn.execute("DELETE FROM probe_runs WHERE is_demo = 1")
+            self._conn.execute("DELETE FROM alert_history WHERE id LIKE 'demo-%'")
+            if not has_live_runs:
+                self._conn.execute("DELETE FROM alert_states")
+            else:
+                self._conn.execute("DELETE FROM alert_states WHERE is_demo = 1")
+            self._conn.commit()
+
+    def prune_old_runs(self, keep_days: int = 60) -> None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, keep_days))).isoformat()
+        with self._lock:
+            self._conn.execute("DELETE FROM probe_runs WHERE checked_at < ?", (cutoff,))
+            self._conn.execute("DELETE FROM alert_history WHERE created_at < ?", (cutoff,))
+            self._conn.commit()
 
     def save_probe_run(self, record: ProbeRunRecord) -> None:
         self.save_probe_runs([record])
@@ -167,22 +225,37 @@ class MonitorStore:
             payload=json.loads(row["payload_json"]),
         )
 
-    def get_latest_probe_runs(self) -> dict[tuple[ProbeType, Market | None], ProbeRunRecord]:
+    def get_latest_probe_runs(
+        self,
+        *,
+        is_demo: bool | None = None,
+    ) -> dict[tuple[ProbeType, Market | None], ProbeRunRecord]:
+        where_clause = ""
+        outer_filter = ""
+        params: list[Any] = []
+        if is_demo is not None:
+            flag = 1 if is_demo else 0
+            where_clause = "WHERE is_demo = ?"
+            outer_filter = "WHERE r.is_demo = ?"
+            params = [flag, flag]
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT r.*
                 FROM probe_runs r
                 INNER JOIN (
                     SELECT probe_type, COALESCE(market, '') AS mkt_key, MAX(checked_at) AS max_ts
                     FROM probe_runs
+                    {where_clause}
                     GROUP BY probe_type, COALESCE(market, '')
                 ) latest
                 ON r.probe_type = latest.probe_type
                    AND COALESCE(r.market, '') = latest.mkt_key
                    AND r.checked_at = latest.max_ts
+                {outer_filter}
                 ORDER BY r.checked_at DESC
-                """
+                """,
+                params,
             ).fetchall()
         result: dict[tuple[ProbeType, Market | None], ProbeRunRecord] = {}
         for row in rows:
@@ -198,6 +271,7 @@ class MonitorStore:
         limit: int = 50,
         probe_type: ProbeType | None = None,
         market: Market | None = None,
+        is_demo: bool | None = None,
     ) -> list[ProbeRunRecord]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -207,6 +281,9 @@ class MonitorStore:
         if market is not None:
             clauses.append("market = ?")
             params.append(market.value)
+        if is_demo is not None:
+            clauses.append("is_demo = ?")
+            params.append(1 if is_demo else 0)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         with self._lock:
@@ -234,21 +311,22 @@ class MonitorStore:
             updated_at=row["updated_at"],
         )
 
-    def upsert_alert_state(self, state: AlertState) -> None:
+    def upsert_alert_state(self, state: AlertState, *, is_demo: bool = False) -> None:
         updated = state.updated_at or datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO alert_states (
                     alert_key, phase, severity, consecutive_failures,
-                    last_alerted_at, last_status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    last_alerted_at, last_status, is_demo, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(alert_key) DO UPDATE SET
                     phase=excluded.phase,
                     severity=excluded.severity,
                     consecutive_failures=excluded.consecutive_failures,
                     last_alerted_at=excluded.last_alerted_at,
                     last_status=excluded.last_status,
+                    is_demo=excluded.is_demo,
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -258,6 +336,7 @@ class MonitorStore:
                     state.consecutive_failures,
                     state.last_alerted_at,
                     state.last_status.value,
+                    1 if is_demo else 0,
                     updated,
                 ),
             )
@@ -271,7 +350,7 @@ class MonitorStore:
                 ).fetchone()
             else:
                 row = self._conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM alert_states WHERE phase = 'firing' AND alert_key LIKE ?",
+                    "SELECT COUNT(*) AS cnt FROM alert_states WHERE phase = 'firing' AND (alert_key LIKE ? OR alert_key LIKE '%:ALL')",
                     (f"%:{market.value}",),
                 ).fetchone()
         return int(row["cnt"]) if row else 0

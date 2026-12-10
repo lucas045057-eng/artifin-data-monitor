@@ -63,10 +63,16 @@ def _parse_iso_timestamp(raw: str | None, default_tz: str) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def determine_time_slot(market_cfg: MarketConfig, now_utc: datetime) -> tuple[str, bool]:
+def determine_time_slot(
+    market_cfg: MarketConfig,
+    now_utc: datetime,
+    open_trade_dates: set[str] | list[str] | None = None,
+) -> tuple[str, bool]:
     """Return (slot_id, is_active_session) for a market at a given UTC timestamp."""
     local_dt = _ensure_utc(now_utc).astimezone(ZoneInfo(market_cfg.timezone))
     if local_dt.weekday() >= 5:
+        return ("off_hours", False)
+    if open_trade_dates is not None and local_dt.strftime("%Y-%m-%d") not in open_trade_dates:
         return ("off_hours", False)
 
     current_minutes = local_dt.hour * 60 + local_dt.minute
@@ -76,14 +82,19 @@ def determine_time_slot(market_cfg: MarketConfig, now_utc: datetime) -> tuple[st
             continue
         start_min = int(match.group(1)) * 60 + int(match.group(2))
         end_min = int(match.group(3)) * 60 + int(match.group(4))
-        if start_min <= current_minutes <= end_min:
-            is_active = not slot.id.endswith("_close")
-            return (slot.id, is_active)
+        is_close = slot.id.endswith("_close")
+        in_window = (
+            start_min <= current_minutes <= end_min
+            if is_close
+            else start_min <= current_minutes < end_min
+        )
+        if in_window:
+            return (slot.id, not is_close)
     return ("off_hours", False)
 
 
 def _pct_diff(actual: float, reference: float) -> float:
-    return round(abs(actual - reference) / reference * 100.0, 4)
+    return round((actual - reference) / reference * 100.0, 4)
 
 
 def evaluate_quote_sample(
@@ -148,7 +159,8 @@ def evaluate_quote_sample(
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(f"fallback active: {quote.fallback_reason.strip()}")
 
-        if quote.delay_minutes is not None and quote.delay_minutes > 0:
+        max_delay_minutes = thresholds.quote_stale_seconds / 60.0
+        if quote.delay_minutes is not None and quote.delay_minutes > max_delay_minutes:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(f"quote delayed by {quote.delay_minutes:.1f}m")
 
@@ -169,29 +181,31 @@ def evaluate_quote_sample(
     price_diff_pct: float | None = None
     if quote.price is not None and quote.price > 0 and ref_price is not None and ref_price > 0:
         price_diff_pct = _pct_diff(quote.price, ref_price)
-        if price_diff_pct > thresholds.price_diff_pct_limit * 2:
+        abs_price_diff = abs(price_diff_pct)
+        if abs_price_diff > thresholds.price_diff_pct_limit * 2:
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(
-                f"price diff vs {ref_source} {price_diff_pct:.3f}% > {thresholds.price_diff_pct_limit * 2:.2f}%"
+                f"price diff vs {ref_source} {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit * 2:.2f}%"
             )
-        elif price_diff_pct > thresholds.price_diff_pct_limit:
+        elif abs_price_diff > thresholds.price_diff_pct_limit:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(
-                f"price diff vs {ref_source} {price_diff_pct:.3f}% > {thresholds.price_diff_pct_limit:.2f}%"
+                f"price diff vs {ref_source} {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit:.2f}%"
             )
 
     open_diff_pct: float | None = None
     if quote.open is not None and quote.open > 0 and ref_open is not None and ref_open > 0:
         open_diff_pct = _pct_diff(quote.open, ref_open)
-        if open_diff_pct > thresholds.open_diff_pct_limit * 2:
+        abs_open_diff = abs(open_diff_pct)
+        if abs_open_diff > thresholds.open_diff_pct_limit * 2:
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(
-                f"open diff vs {ref_source} {open_diff_pct:.3f}% > {thresholds.open_diff_pct_limit * 2:.2f}%"
+                f"open diff vs {ref_source} {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit * 2:.2f}%"
             )
-        elif open_diff_pct > thresholds.open_diff_pct_limit:
+        elif abs_open_diff > thresholds.open_diff_pct_limit:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(
-                f"open diff vs {ref_source} {open_diff_pct:.3f}% > {thresholds.open_diff_pct_limit:.2f}%"
+                f"open diff vs {ref_source} {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit:.2f}%"
             )
 
     return QuoteCheckItem(
@@ -253,32 +267,34 @@ def evaluate_call_auction(
     diff_vs_open_pct: float | None = None
     if indicative is not None and indicative > 0 and official_open is not None and official_open > 0:
         diff_vs_open_pct = _pct_diff(indicative, official_open)
-        if diff_vs_open_pct > thresholds.call_auction_diff_pct_limit * 2:
+        abs_open_diff = abs(diff_vs_open_pct)
+        if abs_open_diff > thresholds.call_auction_diff_pct_limit * 2:
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(
-                f"indicative vs official open diff {diff_vs_open_pct:.3f}% > "
+                f"indicative vs official open diff {diff_vs_open_pct:+.3f}% > "
                 f"{thresholds.call_auction_diff_pct_limit * 2:.2f}%"
             )
-        elif diff_vs_open_pct > thresholds.call_auction_diff_pct_limit:
+        elif abs_open_diff > thresholds.call_auction_diff_pct_limit:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(
-                f"indicative vs official open diff {diff_vs_open_pct:.3f}% > "
+                f"indicative vs official open diff {diff_vs_open_pct:+.3f}% > "
                 f"{thresholds.call_auction_diff_pct_limit:.2f}%"
             )
 
     diff_vs_ref_pct: float | None = None
     if indicative is not None and indicative > 0 and ref_open is not None and ref_open > 0:
         diff_vs_ref_pct = _pct_diff(indicative, ref_open)
-        if diff_vs_ref_pct > thresholds.call_auction_diff_pct_limit * 2:
+        abs_ref_diff = abs(diff_vs_ref_pct)
+        if abs_ref_diff > thresholds.call_auction_diff_pct_limit * 2:
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(
-                f"indicative vs ref open diff {diff_vs_ref_pct:.3f}% > "
+                f"indicative vs ref open diff {diff_vs_ref_pct:+.3f}% > "
                 f"{thresholds.call_auction_diff_pct_limit * 2:.2f}%"
             )
-        elif diff_vs_ref_pct > thresholds.call_auction_diff_pct_limit:
+        elif abs_ref_diff > thresholds.call_auction_diff_pct_limit:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(
-                f"indicative vs ref open diff {diff_vs_ref_pct:.3f}% > "
+                f"indicative vs ref open diff {diff_vs_ref_pct:+.3f}% > "
                 f"{thresholds.call_auction_diff_pct_limit:.2f}%"
             )
 

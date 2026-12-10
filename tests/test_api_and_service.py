@@ -13,8 +13,8 @@ from artifin_monitor.api import create_app
 from artifin_monitor.clients.artifin import ArtifinClient
 from artifin_monitor.clients.reference import TencentRefClient
 from artifin_monitor.config import AppSettings
-from artifin_monitor.models import Market, ProbeStatus, ProbeType
-from artifin_monitor.probes import PROBE_REGISTRY
+from artifin_monitor.models import AssetClass, Market, MarketConfig, ProbeStatus, ProbeType, SymbolConfig
+from artifin_monitor.probes import PROBE_REGISTRY, ProbeContext, get_probe
 from artifin_monitor.scheduler import MonitorScheduler
 from artifin_monitor.service import MonitorService
 from artifin_monitor.storage.sqlite_store import MonitorStore
@@ -157,17 +157,32 @@ def test_sqlite_store_timeliness_tracker_preserves_earliest(tmp_path: Path) -> N
             finality="provisional",
             observed_at="2026-12-10T15:12:00+08:00",
         )
-        assert r1["t1_provisional_at"] == "2026-12-10T15:12:00+08:00"
+        assert r1["t1_provisional_at"] == "2026-12-10T07:12:00+00:00"
         assert r1["t2_final_at"] is None
 
-        # Later provisional poll does not overwrite earliest T1.
+        # Later provisional poll (even with +00:00 offset) does not overwrite earliest T1.
         r2 = store.record_timeliness_observation(
             Market.CN,
             "2026-12-10",
             finality="provisional",
-            observed_at="2026-12-10T15:25:00+08:00",
+            observed_at="2026-12-10T07:55:00+00:00",
         )
-        assert r2["t1_provisional_at"] == "2026-12-10T15:12:00+08:00"
+        assert r2["t1_provisional_at"] == "2026-12-10T07:12:00+00:00"
+
+        # Earlier US observation across midnight UTC (-05:00 vs +00:00) wins chronologically.
+        store.record_timeliness_observation(
+            Market.US,
+            "2026-12-10",
+            finality="provisional",
+            observed_at="2026-12-11T00:10:00+00:00",
+        )
+        us_early = store.record_timeliness_observation(
+            Market.US,
+            "2026-12-10",
+            finality="provisional",
+            observed_at="2026-12-10T16:20:00-05:00",
+        )
+        assert us_early["t1_provisional_at"] == "2026-12-10T21:20:00+00:00"
 
         # Final poll records T2 while keeping T1 intact.
         r3 = store.record_timeliness_observation(
@@ -176,8 +191,8 @@ def test_sqlite_store_timeliness_tracker_preserves_earliest(tmp_path: Path) -> N
             finality="final",
             observed_at="2026-12-10T15:52:00+08:00",
         )
-        assert r3["t1_provisional_at"] == "2026-12-10T15:12:00+08:00"
-        assert r3["t2_final_at"] == "2026-12-10T15:52:00+08:00"
+        assert r3["t1_provisional_at"] == "2026-12-10T07:12:00+00:00"
+        assert r3["t2_final_at"] == "2026-12-10T07:52:00+00:00"
     finally:
         store.close()
 
@@ -330,7 +345,7 @@ async def test_live_mode_all_probes_and_feishu_alert_dispatch(tmp_path: Path) ->
         if path == "/internal/market/trade-calendar":
             return httpx.Response(
                 200,
-                json={"ok": True, "data": ["2026-12-08", "2026-12-09"]},
+                json={"ok": True, "data": ["2026-12-08", "2026-12-09", "2026-12-10"]},
             )
         if path.startswith("/internal/market/daily-bars/"):
             return httpx.Response(
@@ -400,6 +415,8 @@ async def test_live_mode_all_probes_and_feishu_alert_dispatch(tmp_path: Path) ->
         assert snap.mode == "live"
         assert snap.healthz_ok is True
         assert any(q.symbol == "600519.SH" and q.status == ProbeStatus.DEGRADED for q in snap.quote_checks)
+        unprobed_slots = [s for s in snap.quote_slots if s.slot_id != "cn_intraday_am"]
+        assert all(s.sample_count == 0 and s.status == ProbeStatus.OK for s in unprobed_slots)
         assert len(feishu_calls) >= 1
 
         # Verify scheduler registers expected CN/HK/US jobs.
@@ -415,3 +432,241 @@ async def test_live_mode_all_probes_and_feishu_alert_dispatch(tmp_path: Path) ->
         assert feishu_calls[-1]["card"]["header"]["template"] == "green"
     finally:
         await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_artifin_client_meta_fallback_v1_routes_and_healthz_rejection() -> None:
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, dict(request.url.params)))
+        if request.url.path == "/healthz":
+            return httpx.Response(200, text="<html>maintenance</html>")
+        if request.url.raw_path.startswith(b"/internal/market/quote/BRK%2FB"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "data": {"symbol": "BRK/B", "price": 450.0, "open": 448.0, "quote_type": "realtime"},
+                    "meta": {"fallback_used": True, "fallback_reason": "primary_feed_timeout"},
+                },
+            )
+        if request.url.path == "/v1/cn/etf/510300.SH/daily":
+            return httpx.Response(200, json={"items": [{"trade_date": "2026-12-09", "open": 4.0, "close": 4.02}]})
+        if request.url.path == "/v1/cn/index/000300.SH/daily":
+            return httpx.Response(200, json={"items": [{"trade_date": "2026-12-09", "open": 3950.0, "close": 3960.0}]})
+        if request.url.path == "/v1/datasets/cn_stock_call_auction/rows":
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(404)
+
+    async with ArtifinClient("https://data.artifin.ai", "arti_ak_test", transport=httpx.MockTransport(handler)) as client:
+        hz = await client.healthz()
+        assert hz.ok is False and hz.error_code == "INVALID_HEALTHZ"
+
+        q = await client.get_quote("BRK/B", market="US")
+        assert q.ok is True and q.data is not None
+        assert q.data.fallback_reason == "primary_feed_timeout"
+
+        etf_bars = await client.get_v1_stock_daily("CN", "510300.SH", "2026-12-01", "2026-12-09", asset_class=AssetClass.ETF)
+        assert etf_bars.ok is True and len(etf_bars.data or []) == 1
+
+        idx_bars = await client.get_v1_stock_daily("CN", "000300.SH", "2026-12-01", "2026-12-09", asset_class=AssetClass.INDEX)
+        assert idx_bars.ok is True and len(idx_bars.data or []) == 1
+
+        await client.get_call_auction_rows("2026-12-10", "2026-12-10", limit=50, subject_key="600519.SH")
+
+    assert ("/v1/cn/etf/510300.SH/daily", {"start_date": "2026-12-01", "end_date": "2026-12-09", "limit": "500"}) in seen
+    assert ("/v1/cn/index/000300.SH/daily", {"start": "2026-12-01", "end": "2026-12-09", "limit": "500"}) in seen
+    assert ("/v1/datasets/cn_stock_call_auction/rows", {"start_date": "2026-12-10", "end_date": "2026-12-10", "limit": "50", "subject_key": "600519.SH"}) in seen
+
+
+@pytest.mark.asyncio
+async def test_daily_timeliness_probe_skips_preclose_and_historical_checked_at(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/internal/market/trade-calendar":
+            return httpx.Response(200, json={"ok": True, "data": ["2026-12-08", "2026-12-09", "2026-12-10"]})
+        if request.url.path.startswith("/internal/market/daily-bars/"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "data": [
+                        {"trade_date": "2026-12-08", "open": 100.0, "close": 101.0, "finality": "final"},
+                        {"trade_date": "2026-12-09", "open": 101.0, "close": 102.0, "finality": "final", "ingested_at": "2026-12-09T15:35:00+08:00"},
+                        {"trade_date": "2026-12-10", "open": 102.0, "close": 102.5, "finality": "provisional", "as_of": "2026-12-10T10:30:00+08:00"},
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = AppSettings(monitor_config_path=_CONFIG_PATH, sqlite_db_path=str(tmp_path / "t.db"), enable_scheduler=False)
+    from artifin_monitor.config import load_monitor_config
+    mon_cfg = load_monitor_config(_CONFIG_PATH)
+    mon_cfg.markets = {
+        Market.CN: MarketConfig(
+            name="A股",
+            timezone="Asia/Shanghai",
+            close_time="15:00",
+            daily_sla_minutes=90,
+            symbols=[SymbolConfig(symbol="600519.SH", name="贵州茅台", asset_class=AssetClass.EQUITY_PROFITABLE)],
+        )
+    }
+    store = MonitorStore(cfg.sqlite_db_path)
+    async with ArtifinClient("https://data.artifin.ai", "k", transport=httpx.MockTransport(handler)) as client:
+        ctx = ProbeContext(
+            artifin_client=client,
+            ref_client=TencentRefClient(transport=_tencent_mock_transport()),
+            config=mon_cfg,
+            has_api_key=True,
+            now_utc=datetime(2026, 12, 10, 2, 30, tzinfo=timezone.utc),  # 10:30 CST pre-close
+            store=store,
+        )
+        runs = await get_probe(ProbeType.DAILY_TIMELINESS).run(ctx, market=Market.CN)
+    assert len(runs) == 1
+    assert runs[0].status == ProbeStatus.OK
+    assert store.get_timeliness_observation(Market.CN, "2026-12-10") is None
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_demo_to_live_isolation_and_feishu_retry_safety(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "transition.db")
+    demo_settings = AppSettings(
+        arti_data_base_url="https://data.artifin.ai",
+        arti_data_api_key="",
+        monitor_config_path=_CONFIG_PATH,
+        sqlite_db_path=db_path,
+        enable_scheduler=False,
+    )
+    demo_svc = MonitorService(
+        demo_settings,
+        artifin_client=ArtifinClient("https://data.artifin.ai", transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"status": "ok"}))),
+        ref_client=TencentRefClient(transport=_tencent_mock_transport()),
+    )
+    await demo_svc.ensure_initial_data()
+    assert demo_svc.get_dashboard_snapshot().mode == "demo"
+    await demo_svc.aclose()
+
+    feishu_status = {"code": 502}
+    feishu_sent: list[dict[str, object]] = []
+    quote_ok = {"healthy": False}
+
+    def live_artifin(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/healthz":
+            return httpx.Response(200, json={"status": "ok"})
+        if p in {"/data-status", "/internal/market/data-quality"}:
+            return httpx.Response(200, json={"ok": True, "data": []})
+        if p.startswith("/internal/market/quote/"):
+            sym = p.rsplit("/", 1)[-1]
+            if not quote_ok["healthy"] and sym == "600519.SH":
+                return httpx.Response(503, json={"detail": "down"})
+            prices = {
+                "600519.SH": (1525.0, 1520.0),
+                "000001.SZ": (11.40, 11.35),
+                "300750.SZ": (268.0, 266.0),
+                "510300.SH": (4.02, 4.00),
+                "000300.SH": (3960.0, 3950.0),
+                "00700.HK": (412.0, 410.0),
+                "09988.HK": (96.5, 96.0),
+                "03690.HK": (162.0, 160.0),
+                "AAPL": (244.5, 243.0),
+                "NVDA": (138.5, 137.0),
+                "TSLA": (388.0, 385.0),
+            }
+            pr, op = prices.get(sym, (100.0, 100.0))
+            return httpx.Response(200, json={"ok": True, "data": {"symbol": sym, "price": pr, "open": op, "quote_type": "realtime", "as_of": "2026-12-10T10:29:50+08:00"}})
+        if p == "/v1/datasets/cn_stock_call_auction/rows":
+            sk = request.url.params.get("subject_key", "600519.SH")
+            opens = {"600519.SH": 1520.0, "000001.SZ": 11.35, "300750.SZ": 266.0}
+            return httpx.Response(200, json={"items": [{"trade_date": "2026-12-10", "symbol": sk, "indicative_price": opens.get(sk, 100.0)}]})
+        if p == "/internal/market/trade-calendar":
+            return httpx.Response(200, json={"ok": True, "data": ["2026-12-08", "2026-12-09", "2026-12-10"]})
+        if p.startswith("/internal/market/daily-bars/"):
+            return httpx.Response(200, json={"ok": True, "data": [{"trade_date": "2026-12-08", "open": 100.0, "close": 101.0, "pe": 20.0, "finality": "final", "ingested_at": "2026-12-08T15:30:00+08:00"}, {"trade_date": "2026-12-09", "open": 101.0, "close": 102.0, "pe": 20.0, "finality": "final", "ingested_at": "2026-12-09T15:30:00+08:00"}]})
+        return httpx.Response(404)
+
+    def feishu_handler(request: httpx.Request) -> httpx.Response:
+        if feishu_status["code"] != 200:
+            return httpx.Response(feishu_status["code"], text="upstream error")
+        feishu_sent.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"code": 0})
+
+    live_settings = AppSettings(
+        arti_data_base_url="https://data.artifin.ai",
+        arti_data_api_key="arti_ak_live",
+        feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test",
+        monitor_config_path=_CONFIG_PATH,
+        sqlite_db_path=db_path,
+        enable_scheduler=False,
+    )
+    live_svc = MonitorService(
+        live_settings,
+        artifin_client=ArtifinClient("https://data.artifin.ai", "arti_ak_live", transport=httpx.MockTransport(live_artifin)),
+        ref_client=TencentRefClient(transport=_tencent_mock_transport()),
+        notifier=FeishuNotifier(webhook_url=live_settings.feishu_webhook_url, transport=httpx.MockTransport(feishu_handler)),
+    )
+    try:
+        # Transition clears demo data without firing fake [RECOVERY] on HK.
+        await live_svc.ensure_initial_data()
+        assert live_svc.get_dashboard_snapshot().mode == "live"
+        assert feishu_sent == []  # 502 suppressed delivery
+
+        # Feishu recovers -> P1 retries immediately on next run (was not swallowed).
+        feishu_status["code"] = 200
+        now = datetime(2026, 12, 10, 2, 30, tzinfo=timezone.utc)
+        await live_svc.run_probes(probe_type=ProbeType.QUOTE, market=Market.CN, now_utc=now)
+        assert len(feishu_sent) == 1
+        assert feishu_sent[0]["card"]["header"]["template"] == "red"
+
+        # Now quote recovers while Feishu fails 502 -> RECOVERY must retry when Feishu comes back.
+        quote_ok["healthy"] = True
+        feishu_status["code"] = 502
+        await live_svc.run_probes(probe_type=ProbeType.QUOTE, market=Market.CN, now_utc=now)
+        assert len(feishu_sent) == 1
+
+        feishu_status["code"] = 200
+        await live_svc.run_probes(probe_type=ProbeType.QUOTE, market=Market.CN, now_utc=now)
+        assert len(feishu_sent) == 2
+        assert feishu_sent[1]["card"]["header"]["template"] == "green"
+    finally:
+        await live_svc.aclose()
+
+
+def test_api_csrf_admin_token_and_sign_redaction(tmp_path: Path) -> None:
+    settings = AppSettings(
+        arti_data_base_url="https://data.artifin.ai",
+        arti_data_api_key="",
+        feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test",
+        feishu_webhook_secret="top-secret-hmac",
+        admin_api_token="admin-secret-token",
+        monitor_config_path=_CONFIG_PATH,
+        sqlite_db_path=str(tmp_path / "sec.db"),
+        enable_scheduler=False,
+    )
+    service = MonitorService(
+        settings,
+        artifin_client=ArtifinClient("https://data.artifin.ai", transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"status": "ok"}))),
+        ref_client=TencentRefClient(transport=_tencent_mock_transport()),
+        notifier=FeishuNotifier(
+            webhook_url=settings.feishu_webhook_url,
+            secret=settings.feishu_webhook_secret,
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"code": 0})),
+        ),
+    )
+    app = create_app(settings, service=service)
+    with TestClient(app) as client:
+        # Empty simple POST without Content-Type: application/json -> 415 CSRF rejection
+        assert client.post("/api/alerts/test-feishu").status_code == 415
+        # Missing admin token -> 401
+        assert client.post("/api/alerts/test-feishu", json={"dry_run": True}).status_code == 401
+        # Valid token + JSON -> 200 and sign/timestamp stripped from response
+        ok_res = client.post(
+            "/api/alerts/test-feishu",
+            json={"dry_run": True},
+            headers={"X-Admin-Token": "admin-secret-token"},
+        )
+        assert ok_res.status_code == 200
+        payload = ok_res.json()["card_payload"]
+        assert "sign" not in payload and "timestamp" not in payload
+    service.store.close()

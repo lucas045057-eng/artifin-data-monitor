@@ -12,6 +12,7 @@ from artifin_monitor.evaluators.daily import (
 )
 from artifin_monitor.evaluators.quote import escalate_status
 from artifin_monitor.models import (
+    AssetClass,
     DailyBarRaw,
     DailySymbolCompleteness,
     DailyTimelinessPoint,
@@ -71,11 +72,20 @@ async def _fetch_bars_with_fallback(
     symbol: str,
     start_date: str,
     end_date: str,
+    *,
+    asset_class: AssetClass = AssetClass.EQUITY_PROFITABLE,
 ) -> tuple[bool, list[DailyBarRaw], str | None]:
     primary = await ctx.artifin_client.get_daily_bars(symbol, start_date, end_date)
     if primary.ok and primary.data is not None:
         return True, primary.data, None
-    fallback = await ctx.artifin_client.get_v1_stock_daily(market.value, symbol, start_date, end_date)
+    fallback = await ctx.artifin_client.get_v1_stock_daily(
+        market.value,
+        symbol,
+        start_date,
+        end_date,
+        asset_class=asset_class,
+        limit=500,
+    )
     if fallback.ok and fallback.data is not None:
         return True, fallback.data, None
     err = primary.error_message or fallback.error_message or "daily bars unavailable"
@@ -115,7 +125,12 @@ class DailyCompletenessProbe:
 
             async def _check_symbol(sym: SymbolConfig) -> tuple[DailySymbolCompleteness, str | None]:
                 ok, bars, err = await _fetch_bars_with_fallback(
-                    ctx, mkt, sym.symbol, range_start, range_end
+                    ctx,
+                    mkt,
+                    sym.symbol,
+                    range_start,
+                    range_end,
+                    asset_class=sym.asset_class,
                 )
                 evaluated = evaluate_daily_completeness(
                     sym,
@@ -181,7 +196,7 @@ class DailyTimelinessProbe:
             if market_cfg is None or not market_cfg.symbols:
                 continue
             start = time.perf_counter()
-            expected_dates, _ = await _resolve_expected_dates(
+            expected_dates, today_str = await _resolve_expected_dates(
                 ctx,
                 mkt,
                 market_cfg,
@@ -191,9 +206,22 @@ class DailyTimelinessProbe:
             if not expected_dates:
                 continue
 
+            tz = ZoneInfo(market_cfg.timezone)
+            hour_str, minute_str = market_cfg.close_time.split(":")
+            today_close_utc = datetime.strptime(today_str, "%Y-%m-%d").replace(
+                hour=int(hour_str),
+                minute=int(minute_str),
+                tzinfo=tz,
+            ).astimezone(timezone.utc)
+
             anchor = market_cfg.symbols[0]
             ok, bars, err = await _fetch_bars_with_fallback(
-                ctx, mkt, anchor.symbol, expected_dates[0], expected_dates[-1]
+                ctx,
+                mkt,
+                anchor.symbol,
+                expected_dates[0],
+                expected_dates[-1],
+                asset_class=anchor.asset_class,
             )
             bars_by_date = {b.trade_date[:10]: b for b in bars} if ok else {}
 
@@ -203,33 +231,50 @@ class DailyTimelinessProbe:
                 t1_at: str | None = None
                 t2_at: str | None = None
                 ingested_at: str | None = bar.ingested_at if bar else None
+                finality_norm = (bar.finality or "final").strip().lower() if bar is not None else "final"
+                is_today = trade_date == today_str
+                is_pre_close_today = is_today and ctx.now_utc < today_close_utc
 
-                if bar is not None:
-                    finality_norm = (bar.finality or "final").strip().lower()
-                    observed_ts = bar.ingested_at or bar.as_of or checked_at
-                    if ctx.store is not None:
-                        tracked = ctx.store.record_timeliness_observation(
-                            mkt,
-                            trade_date,
-                            finality=finality_norm,
-                            observed_at=observed_ts,
-                            ingested_at=bar.ingested_at,
-                        )
-                        t1_at = tracked.get("t1_provisional_at")
-                        t2_at = tracked.get("t2_final_at")
-                        ingested_at = tracked.get("ingested_at") or ingested_at
+                if bar is not None and not is_pre_close_today:
+                    if is_today:
+                        observed_ts: str | None = bar.ingested_at or bar.as_of or checked_at
                     else:
-                        if finality_norm == "provisional":
-                            t1_at = observed_ts
+                        # Historical bars must not fabricate today's checked_at or market close as_of.
+                        observed_ts = bar.ingested_at
+
+                    if observed_ts is not None:
+                        if ctx.store is not None:
+                            tracked = ctx.store.record_timeliness_observation(
+                                mkt,
+                                trade_date,
+                                finality=finality_norm,
+                                observed_at=observed_ts,
+                                ingested_at=bar.ingested_at,
+                            )
+                            t1_at = tracked.get("t1_provisional_at")
+                            t2_at = tracked.get("t2_final_at")
+                            ingested_at = tracked.get("ingested_at") or ingested_at
                         else:
-                            t2_at = observed_ts
-                elif ctx.store is not None:
+                            if finality_norm == "provisional":
+                                t1_at = observed_ts
+                            else:
+                                t2_at = observed_ts
+                    elif ctx.store is not None:
+                        tracked = ctx.store.get_timeliness_observation(mkt, trade_date)
+                        if tracked is not None:
+                            t1_at = tracked.get("t1_provisional_at")
+                            t2_at = tracked.get("t2_final_at")
+                            ingested_at = tracked.get("ingested_at") or ingested_at
+                elif bar is None and ctx.store is not None:
                     tracked = ctx.store.get_timeliness_observation(mkt, trade_date)
                     if tracked is not None:
                         t1_at = tracked.get("t1_provisional_at")
                         t2_at = tracked.get("t2_final_at")
                         ingested_at = tracked.get("ingested_at")
 
+                bar_final_present = bool(
+                    bar is not None and not is_today and finality_norm != "provisional"
+                )
                 point = evaluate_daily_timeliness(
                     mkt,
                     trade_date,
@@ -238,6 +283,7 @@ class DailyTimelinessProbe:
                     t2_final_at=t2_at,
                     ingested_at=ingested_at,
                     now_utc=ctx.now_utc,
+                    bar_final_present=bar_final_present,
                 )
                 points.append(point)
 

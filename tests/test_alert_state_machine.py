@@ -81,3 +81,21 @@ def test_alert_state_machine_consecutive_failures_threshold() -> None:
     assert f2.should_notify
     assert f2.action == "fire"
     assert f2.severity == AlertSeverity.P1
+
+
+def test_alert_state_machine_p1_to_p2_to_p1_flapping_respects_cooldown() -> None:
+    sm = AlertStateMachine(cooldown_minutes=30, consecutive_failures_to_alert=1)
+    t0 = datetime(2026, 12, 10, 1, 0, tzinfo=timezone.utc)
+
+    d1 = sm.evaluate(None, alert_key="quote:CN", status=ProbeStatus.FAILED, now_utc=t0)
+    assert d1.should_notify and d1.severity == AlertSeverity.P1
+
+    # Brief improvement to DEGRADED inside cooldown stays suppressed and retains P1 severity
+    d2 = sm.evaluate(d1.next_state, alert_key="quote:CN", status=ProbeStatus.DEGRADED, now_utc=t0 + timedelta(minutes=5))
+    assert not d2.should_notify
+    assert d2.next_state.severity == AlertSeverity.P1
+
+    # Returning to FAILED inside cooldown must NOT bypass cooldown via fake P2->P1 escalation
+    d3 = sm.evaluate(d2.next_state, alert_key="quote:CN", status=ProbeStatus.FAILED, now_utc=t0 + timedelta(minutes=10))
+    assert not d3.should_notify
+    assert d3.action == "none"

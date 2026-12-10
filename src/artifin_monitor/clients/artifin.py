@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import time
 from typing import Any, Generic, TypeVar
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from artifin_monitor.models import CallAuctionRowRaw, DailyBarRaw, QuoteSnapshotRaw
+from artifin_monitor.models import AssetClass, CallAuctionRowRaw, DailyBarRaw, QuoteSnapshotRaw
+
+
+def _encode_symbol(symbol: str) -> str:
+    return quote(symbol, safe="")
 
 T = TypeVar("T")
 
@@ -41,17 +46,21 @@ def _extract_error(body: Any, status_code: int | None) -> tuple[str, str]:
     return f"HTTP_{status_code or 'ERROR'}", f"Upstream request failed with HTTP {status_code}"
 
 
-def _unwrap_envelope(body: Any, status_code: int | None) -> tuple[bool, Any, str | None, str | None]:
+def _unwrap_envelope(
+    body: Any,
+    status_code: int | None,
+) -> tuple[bool, Any, dict[str, Any], str | None, str | None]:
     """Unwrap ApiResponse {ok, data, error, meta} or pass through direct payloads."""
+    meta = body.get("meta") if isinstance(body, dict) and isinstance(body.get("meta"), dict) else {}
     if isinstance(body, dict) and "ok" in body:
         if body.get("ok") is False:
             code, msg = _extract_error(body, status_code)
-            return False, None, code, msg
-        return True, body.get("data"), None, None
+            return False, None, meta, code, msg
+        return True, body.get("data"), meta, None, None
     if isinstance(body, dict) and body.get("error") is not None and "data" not in body:
         code, msg = _extract_error(body, status_code)
-        return False, None, code, msg
-    return True, body, None, None
+        return False, None, meta, code, msg
+    return True, body, meta, None, None
 
 
 def _extract_list_payload(payload: Any, candidate_keys: tuple[str, ...]) -> list[Any]:
@@ -209,8 +218,27 @@ class ArtifinClient:
                 error_code=raw.error_code,
                 error_message=raw.error_message,
             )
-        payload = raw.data if isinstance(raw.data, dict) else {"value": raw.data}
-        status_val = str(payload.get("status", "ok")).lower()
+        if not isinstance(raw.data, dict) or "raw_text" in raw.data:
+            return FetchResult(
+                ok=False,
+                status_code=raw.status_code,
+                latency_ms=raw.latency_ms,
+                data=raw.data if isinstance(raw.data, dict) else {"value": raw.data},
+                error_code="INVALID_HEALTHZ",
+                error_message="Healthz response is not a valid JSON object",
+            )
+        payload = raw.data
+        if payload.get("ok") is False:
+            code, msg = _extract_error(payload, raw.status_code)
+            return FetchResult(
+                ok=False,
+                status_code=raw.status_code,
+                latency_ms=raw.latency_ms,
+                data=payload,
+                error_code=code,
+                error_message=msg,
+            )
+        status_val = str(payload.get("status") or "").strip().lower()
         if status_val not in {"ok", "healthy", "pass"}:
             return FetchResult(
                 ok=False,
@@ -218,7 +246,7 @@ class ArtifinClient:
                 latency_ms=raw.latency_ms,
                 data=payload,
                 error_code="UNHEALTHY",
-                error_message=f"Unexpected healthz status: {status_val}",
+                error_message=f"Unexpected healthz status: {status_val or 'missing'}",
             )
         return FetchResult(
             ok=True,
@@ -240,7 +268,7 @@ class ArtifinClient:
                 error_code=raw.error_code,
                 error_message=raw.error_message,
             )
-        ok, payload, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
+        ok, payload, meta, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
         if not ok or not isinstance(payload, dict):
             return FetchResult(
                 ok=False,
@@ -251,6 +279,14 @@ class ArtifinClient:
             )
         normalized = dict(payload)
         normalized.setdefault("symbol", symbol)
+        if not normalized.get("fallback_reason"):
+            meta_reason = meta.get("fallback_reason")
+            if isinstance(meta_reason, str) and meta_reason.strip():
+                normalized["fallback_reason"] = meta_reason.strip()
+            elif meta.get("fallback_used") is True:
+                normalized["fallback_reason"] = "fallback_used"
+        if normalized.get("delay_minutes") is None and meta.get("delay_minutes") is not None:
+            normalized["delay_minutes"] = meta.get("delay_minutes")
         try:
             parsed = QuoteSnapshotRaw.model_validate(normalized)
         except ValidationError as exc:
@@ -277,11 +313,13 @@ class ArtifinClient:
         params: dict[str, Any] = {"realtime": "true" if realtime else "false"}
         if market:
             params["market"] = market
-        raw = await self._request_json(f"/internal/market/quote/{symbol}", params=params)
+        encoded = _encode_symbol(symbol)
+        raw = await self._request_json(f"/internal/market/quote/{encoded}", params=params)
         return self._parse_quote_result(raw, symbol)
 
     async def get_realtime_cn_quote(self, symbol: str) -> FetchResult[QuoteSnapshotRaw]:
-        raw = await self._request_json(f"/internal/market/realtime/cn/quote/{symbol}")
+        encoded = _encode_symbol(symbol)
+        raw = await self._request_json(f"/internal/market/realtime/cn/quote/{encoded}")
         return self._parse_quote_result(raw, symbol)
 
     async def get_call_auction_rows(
@@ -289,10 +327,18 @@ class ArtifinClient:
         start_date: str,
         end_date: str,
         limit: int = 500,
+        subject_key: str | None = None,
     ) -> FetchResult[list[CallAuctionRowRaw]]:
+        params: dict[str, Any] = {
+            "start_date": start_date,
+            "end_date": end_date,
+            "limit": limit,
+        }
+        if subject_key:
+            params["subject_key"] = subject_key
         raw = await self._request_json(
             "/v1/datasets/cn_stock_call_auction/rows",
-            params={"start_date": start_date, "end_date": end_date, "limit": limit},
+            params=params,
         )
         if not raw.ok:
             return FetchResult(
@@ -302,7 +348,7 @@ class ArtifinClient:
                 error_code=raw.error_code,
                 error_message=raw.error_message,
             )
-        ok, payload, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
+        ok, payload, _meta, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
         if not ok:
             return FetchResult(
                 ok=False,
@@ -336,7 +382,7 @@ class ArtifinClient:
                 error_code=raw.error_code,
                 error_message=raw.error_message,
             )
-        ok, payload, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
+        ok, payload, _meta, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
         if not ok:
             return FetchResult(
                 ok=False,
@@ -370,8 +416,9 @@ class ArtifinClient:
         start_date: str,
         end_date: str,
     ) -> FetchResult[list[DailyBarRaw]]:
+        encoded = _encode_symbol(symbol)
         raw = await self._request_json(
-            f"/internal/market/daily-bars/{symbol}",
+            f"/internal/market/daily-bars/{encoded}",
             params={
                 "start_date": start_date,
                 "end_date": end_date,
@@ -386,12 +433,22 @@ class ArtifinClient:
         symbol: str,
         start_date: str,
         end_date: str,
+        *,
+        asset_class: AssetClass = AssetClass.EQUITY_PROFITABLE,
+        limit: int = 500,
     ) -> FetchResult[list[DailyBarRaw]]:
         market_slug = market.lower()
-        raw = await self._request_json(
-            f"/v1/{market_slug}/stock/{symbol}/daily",
-            params={"start": start_date, "end": end_date},
-        )
+        encoded = _encode_symbol(symbol)
+        if market_slug == "cn" and asset_class == AssetClass.ETF:
+            path = f"/v1/cn/etf/{encoded}/daily"
+            params: dict[str, Any] = {"start_date": start_date, "end_date": end_date, "limit": limit}
+        elif market_slug == "cn" and asset_class == AssetClass.INDEX:
+            path = f"/v1/cn/index/{encoded}/daily"
+            params = {"start": start_date, "end": end_date, "limit": limit}
+        else:
+            path = f"/v1/{market_slug}/stock/{encoded}/daily"
+            params = {"start": start_date, "end": end_date, "limit": limit}
+        raw = await self._request_json(path, params=params)
         return self._parse_daily_bars(raw)
 
     async def get_trade_calendar(
@@ -416,7 +473,7 @@ class ArtifinClient:
                 error_code=raw.error_code,
                 error_message=raw.error_message,
             )
-        ok, payload, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
+        ok, payload, _meta, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
         if not ok:
             return FetchResult(
                 ok=False,
@@ -445,7 +502,7 @@ class ArtifinClient:
                 error_code=raw.error_code,
                 error_message=raw.error_message,
             )
-        ok, payload, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
+        ok, payload, _meta, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
         if not ok:
             return FetchResult(
                 ok=False,
@@ -475,7 +532,7 @@ class ArtifinClient:
                 error_code=raw.error_code,
                 error_message=raw.error_message,
             )
-        ok, payload, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
+        ok, payload, _meta, err_code, err_msg = _unwrap_envelope(raw.data, raw.status_code)
         if not ok:
             return FetchResult(
                 ok=False,

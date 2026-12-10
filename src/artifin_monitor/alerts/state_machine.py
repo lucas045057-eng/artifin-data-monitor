@@ -186,16 +186,17 @@ class AlertStateMachine:
                 ),
             )
 
+        preserved_severity = AlertSeverity.P1 if state.severity == AlertSeverity.P1 else target_severity
         return AlertDecision(
             should_notify=False,
             action="none",
-            severity=target_severity,
+            severity=preserved_severity,
             alert_status="firing",
             reason=f"suppressed within {self.cooldown_minutes}m cooldown ({elapsed:.1f}m elapsed)",
             next_state=AlertState(
                 alert_key=alert_key,
                 phase="firing",
-                severity=target_severity,
+                severity=preserved_severity,
                 consecutive_failures=next_failures,
                 last_alerted_at=state.last_alerted_at,
                 last_status=status,

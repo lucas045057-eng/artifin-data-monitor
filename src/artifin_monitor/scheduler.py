@@ -52,7 +52,7 @@ class MonitorScheduler:
             cn_tz = self._service.config.markets[Market.CN].timezone
             self._scheduler.add_job(
                 _safe_run,
-                trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute="16-28/2", timezone=cn_tz),
+                trigger=CronTrigger(day_of_week="mon-fri", hour=9, minute="25-35/2", timezone=cn_tz),
                 kwargs={"probe_type": ProbeType.CALL_AUCTION, "market": Market.CN},
                 id="cn_call_auction",
                 replace_existing=True,
@@ -61,7 +61,7 @@ class MonitorScheduler:
             )
             self._scheduler.add_job(
                 _safe_run,
-                trigger=CronTrigger(day_of_week="mon-fri", hour="9-15", minute="*/5", timezone=cn_tz),
+                trigger=CronTrigger(day_of_week="mon-fri", hour="9-11,13-15", minute="*/5", timezone=cn_tz),
                 kwargs={"probe_type": ProbeType.QUOTE, "market": Market.CN},
                 id="cn_quote_session",
                 replace_existing=True,
@@ -82,7 +82,7 @@ class MonitorScheduler:
             hk_tz = self._service.config.markets[Market.HK].timezone
             self._scheduler.add_job(
                 _safe_run,
-                trigger=CronTrigger(day_of_week="mon-fri", hour="9-16", minute="*/5", timezone=hk_tz),
+                trigger=CronTrigger(day_of_week="mon-fri", hour="9-11,13-16", minute="*/5", timezone=hk_tz),
                 kwargs={"probe_type": ProbeType.QUOTE, "market": Market.HK},
                 id="hk_quote_session",
                 replace_existing=True,
@@ -103,7 +103,7 @@ class MonitorScheduler:
             us_tz = self._service.config.markets[Market.US].timezone
             self._scheduler.add_job(
                 _safe_run,
-                trigger=CronTrigger(day_of_week="mon-fri", hour="9-16", minute="*/5", timezone=us_tz),
+                trigger=CronTrigger(day_of_week="mon-fri", hour="4-16", minute="*/5", timezone=us_tz),
                 kwargs={"probe_type": ProbeType.QUOTE, "market": Market.US},
                 id="us_quote_session",
                 replace_existing=True,
