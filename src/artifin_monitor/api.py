@@ -1,0 +1,170 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import Body, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from artifin_monitor.alerts.feishu import FeishuSendResult
+from artifin_monitor.config import AppSettings
+from artifin_monitor.models import DashboardSnapshot, Market, ProbeType
+from artifin_monitor.scheduler import MonitorScheduler
+from artifin_monitor.service import MonitorService
+
+
+class RunProbesRequest(BaseModel):
+    probe_type: str = "all"
+    market: str = "ALL"
+
+
+class TestFeishuRequest(BaseModel):
+    dry_run: bool = False
+
+
+def _parse_market_param(value: str) -> Market | None:
+    cleaned = value.strip().upper()
+    if not cleaned or cleaned == "ALL":
+        return None
+    try:
+        return Market(cleaned)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid market {value!r}. Expected ALL, CN, HK, or US.",
+        ) from exc
+
+
+def _parse_probe_param(value: str) -> ProbeType | None:
+    cleaned = value.strip().lower()
+    if not cleaned or cleaned == "all":
+        return None
+    try:
+        return ProbeType(cleaned)
+    except ValueError as exc:
+        valid = ", ".join(["all", *(p.value for p in ProbeType)])
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid probe_type {value!r}. Expected one of: {valid}.",
+        ) from exc
+
+
+def create_app(
+    settings: AppSettings | None = None,
+    *,
+    service: MonitorService | None = None,
+) -> FastAPI:
+    app_settings = settings or AppSettings()
+    owns_service = service is None
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        svc = service or MonitorService(app_settings)
+        app.state.service = svc
+        await svc.ensure_initial_data()
+
+        scheduler: MonitorScheduler | None = None
+        if app_settings.enable_scheduler:
+            scheduler = MonitorScheduler(svc)
+            scheduler.start()
+        app.state.scheduler = scheduler
+
+        try:
+            yield
+        finally:
+            if scheduler is not None:
+                scheduler.shutdown()
+            if owns_service:
+                await svc.aclose()
+
+    app = FastAPI(
+        title="Artifin Data Monitor",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    def _svc() -> MonitorService:
+        return app.state.service
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, Any]:
+        svc = _svc()
+        return {
+            "status": "ok",
+            "mode": "live" if svc.settings.has_api_key else "demo",
+            "has_api_key": svc.settings.has_api_key,
+            "feishu_configured": svc.notifier.is_configured,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    @app.get("/api/dashboard", response_model=DashboardSnapshot)
+    async def get_dashboard(market: str = Query(default="ALL")) -> DashboardSnapshot:
+        mkt = _parse_market_param(market)
+        return _svc().get_dashboard_snapshot(market_filter=mkt)
+
+    @app.post("/api/probes/run")
+    async def run_probes(
+        request: RunProbesRequest | None = Body(default=None),
+    ) -> dict[str, Any]:
+        req = request or RunProbesRequest()
+        mkt = _parse_market_param(req.market)
+        probe = _parse_probe_param(req.probe_type)
+        svc = _svc()
+        runs = await svc.run_probes(probe_type=probe or "all", market=mkt)
+        snapshot = svc.get_dashboard_snapshot(market_filter=mkt)
+        return {
+            "ok": True,
+            "runs_count": len(runs),
+            "runs": [r.model_dump() for r in runs],
+            "snapshot": snapshot.model_dump(),
+        }
+
+    @app.get("/api/alerts")
+    async def get_alerts(
+        limit: int = Query(default=50, ge=1, le=200),
+        market: str = Query(default="ALL"),
+    ) -> dict[str, Any]:
+        mkt = _parse_market_param(market)
+        svc = _svc()
+        items = svc.store.list_alerts(limit=limit, market=mkt)
+        return {
+            "items": [item.model_dump() for item in items],
+            "active_count": svc.store.count_active_alerts(market=mkt),
+        }
+
+    @app.post("/api/alerts/test-feishu", response_model=FeishuSendResult)
+    async def test_feishu(
+        request: TestFeishuRequest | None = Body(default=None),
+    ) -> FeishuSendResult:
+        req = request or TestFeishuRequest()
+        return await _svc().send_test_feishu(dry_run=req.dry_run)
+
+    @app.get("/api/config")
+    async def get_config() -> dict[str, Any]:
+        return _svc().get_sanitized_config()
+
+    static_dir = Path(__file__).resolve().parent / "static"
+    index_file = static_dir / "index.html"
+    if index_file.is_file():
+        assets_dir = static_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        static_root = static_dir.resolve()
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str) -> FileResponse:
+            if full_path.startswith(("api/", "api")) or full_path == "healthz":
+                raise HTTPException(status_code=404, detail="Not found")
+            if full_path:
+                candidate = (static_root / full_path).resolve()
+                if candidate.is_file() and static_root in candidate.parents:
+                    return FileResponse(candidate)
+            return FileResponse(index_file)
+
+    return app
