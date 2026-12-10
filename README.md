@@ -2,6 +2,11 @@
 
 面向 `data.artifin.ai` 的金融数据状态监控看板、自动化拨测引擎与飞书异常告警服务，提供移动端优先的 H5 页面与单命令 CLI。
 
+## 在线演示（H5）
+
+- **公网 H5 看板**：[https://artifin-data-monitor.vercel.app](https://artifin-data-monitor.vercel.app)（Vercel 全栈部署，接入实时 `data.artifin.ai` 接口、腾讯财经基准比对与飞书中文卡片告警）
+- **健康检查接口**：[https://artifin-data-monitor.vercel.app/healthz](https://artifin-data-monitor.vercel.app/healthz)
+
 ## 监控能力
 
 - 行情接口监控（`GET /internal/market/quote/{symbol}`、`/internal/market/realtime/cn/quote/{symbol}`、`/v1/datasets/cn_stock_call_auction/rows`）。
@@ -62,9 +67,16 @@ docker compose up -d --build
 
 多阶段 `Dockerfile` 会自动编译 `frontend/` 并将静态 H5 资源打包进 FastAPI 容器，单端口 `8000` 同时提供 H5 页面与 `/api/*` 接口。
 
-### 4. Render 云端 H5 部署
+### 4. Vercel 全栈部署（H5 + FastAPI Serverless）
 
-仓库根目录已提供 [`render.yaml`](render.yaml) Blueprint，可直接通过 Render（Docker Free 免费实例）部署公网 H5 与后端服务：
+仓库根目录提供 [`vercel.json`](vercel.json) 与 [`api/index.py`](api/index.py)，可直接导入 Vercel（免费 Hobby 套餐即可，无需绑卡）：
+
+- `vercel.json` 自动构建 `frontend/` Vite H5 前端，并将 `/api/*` 与 `/healthz` 重写到 `api/index.py`（SQLite 状态落盘在容器可写目录 `/tmp`）。
+- 在 Vercel Project **Settings -> Environment Variables** 中注入 `ARTI_DATA_API_KEY`、`FEISHU_WEBHOOK_URL`、`DASHBOARD_PUBLIC_URL` 即可启用完整 Live + 飞书告警模式（`ENABLE_SCHEDULER=false`）。
+
+### 5. Render 云端 H5 部署
+
+仓库根目录已提供 [`render.yaml`](render.yaml) Blueprint，也可通过 Render Docker Web Service 部署：
 
 - 在 Render 控制台连接本 GitHub 仓库（Web Service / Blueprint），自动按 `Dockerfile` 构建并监听 `/healthz` 健康检查。
 - `ARTI_DATA_API_KEY`、`FEISHU_WEBHOOK_URL`、`DASHBOARD_PUBLIC_URL` 均通过 Render 环境变量安全注入，绝不提交进 Git 仓库。
