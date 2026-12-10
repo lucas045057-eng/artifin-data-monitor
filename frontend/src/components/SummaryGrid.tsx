@@ -34,7 +34,7 @@ export function SummaryGrid({ summary, feishuConfigured }: SummaryGridProps) {
 
   return (
     <section className="kpi-grid" aria-label="核心监测指标">
-      <article className={`kpi-card kpi-tone-${availTone}`}>
+      <article className={`kpi-cell kpi-tone-${availTone}`}>
         <div className="kpi-label">行情可用率</div>
         <div className="kpi-value num">{formatPct(summary.availability_pct)}</div>
         <div className="kpi-sub num">
@@ -49,7 +49,7 @@ export function SummaryGrid({ summary, feishuConfigured }: SummaryGridProps) {
         </div>
       </article>
 
-      <article className={`kpi-card kpi-tone-${dailyTone}`}>
+      <article className={`kpi-cell kpi-tone-${dailyTone}`}>
         <div className="kpi-label">日线 30 天完整率</div>
         <div className="kpi-value num">
           {formatPct(summary.daily_completeness_pct)}
@@ -59,7 +59,7 @@ export function SummaryGrid({ summary, feishuConfigured }: SummaryGridProps) {
         </div>
       </article>
 
-      <article className={`kpi-card kpi-tone-${t2Tone}`}>
+      <article className={`kpi-cell kpi-tone-${t2Tone}`}>
         <div className="kpi-label">收盘落库耗时 T2</div>
         <div className="kpi-value num">
           {formatMinutes(summary.latest_t2_minutes)}
@@ -69,7 +69,7 @@ export function SummaryGrid({ summary, feishuConfigured }: SummaryGridProps) {
         </div>
       </article>
 
-      <article className={`kpi-card kpi-tone-${alertTone}`}>
+      <article className={`kpi-cell kpi-tone-${alertTone}`}>
         <div className="kpi-label">活跃告警数</div>
         <div className="kpi-value num">{summary.active_alerts}</div>
         <div className="kpi-sub">
