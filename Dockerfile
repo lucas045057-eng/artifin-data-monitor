@@ -17,7 +17,9 @@ COPY src/ ./src/
 COPY config/ ./config/
 COPY --from=frontend-builder /app/frontend/dist ./src/artifin_monitor/static
 
-RUN pip install --no-cache-dir -r requirements.txt && pip install --no-cache-dir --no-deps .
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir --no-deps . \
+    && mkdir -p /app/data && chmod 777 /app/data
 
 EXPOSE 8000
 CMD ["python", "-m", "artifin_monitor", "serve"]

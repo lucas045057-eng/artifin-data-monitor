@@ -721,3 +721,35 @@ def test_api_csrf_admin_token_and_sign_redaction(tmp_path: Path) -> None:
         payload = ok_res.json()["card_payload"]
         assert "sign" not in payload and "timestamp" not in payload
     service.store.close()
+
+
+def test_lazy_serverless_startup_mode(tmp_path: Path) -> None:
+    settings = AppSettings(
+        arti_data_base_url="https://data.artifin.ai",
+        arti_data_api_key="",
+        monitor_config_path=_CONFIG_PATH,
+        sqlite_db_path=str(tmp_path / "lazy.db"),
+        enable_scheduler=False,
+    )
+    service = MonitorService(
+        settings,
+        artifin_client=ArtifinClient(
+            "https://data.artifin.ai",
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"status": "ok"})),
+        ),
+        ref_client=TencentRefClient(transport=_tencent_mock_transport()),
+    )
+    app = create_app(settings, service=service, init_on_startup=False)
+    with TestClient(app) as client:
+        # /healthz responds without seeding probe runs first
+        hz = client.get("/healthz")
+        assert hz.status_code == 200
+        assert hz.json()["status"] == "ok"
+        assert not service.store.has_any_runs()
+
+        # First dashboard call lazily initializes probe data
+        dash = client.get("/api/dashboard")
+        assert dash.status_code == 200
+        assert service.store.has_any_runs()
+        assert len(dash.json()["quote_checks"]) == 11
+    service.store.close()

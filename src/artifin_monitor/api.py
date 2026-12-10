@@ -69,15 +69,17 @@ def create_app(
     settings: AppSettings | None = None,
     *,
     service: MonitorService | None = None,
+    init_on_startup: bool = True,
 ) -> FastAPI:
     app_settings = settings or AppSettings()
     owns_service = service is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        svc = service or MonitorService(app_settings)
+        svc = service or getattr(app.state, "service", None) or MonitorService(app_settings)
         app.state.service = svc
-        await svc.ensure_initial_data()
+        if init_on_startup:
+            await svc.ensure_initial_data()
 
         scheduler: MonitorScheduler | None = None
         if app_settings.enable_scheduler:
@@ -100,7 +102,17 @@ def create_app(
     )
 
     def _svc() -> MonitorService:
-        return app.state.service
+        svc = getattr(app.state, "service", None)
+        if svc is None:
+            svc = service or MonitorService(app_settings)
+            app.state.service = svc
+        return svc
+
+    async def _ensure_initialized(svc: MonitorService) -> None:
+        is_demo_filter = False if svc.settings.has_api_key else None
+        has_runs = await asyncio.to_thread(svc.store.has_any_runs, is_demo=is_demo_filter)
+        if not has_runs:
+            await svc.ensure_initial_data()
 
     def _verify_mutation_request(request: Request) -> None:
         content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -134,7 +146,9 @@ def create_app(
     @app.get("/api/dashboard", response_model=DashboardSnapshot)
     async def get_dashboard(market: str = Query(default="ALL")) -> DashboardSnapshot:
         mkt = _parse_market_param(market)
-        return await asyncio.to_thread(_svc().get_dashboard_snapshot, mkt)
+        svc = _svc()
+        await _ensure_initialized(svc)
+        return await asyncio.to_thread(svc.get_dashboard_snapshot, mkt)
 
     @app.post("/api/probes/run")
     async def run_probes(
@@ -179,7 +193,9 @@ def create_app(
         _: None = Depends(_verify_mutation_request),
     ) -> TestFeishuApiResponse:
         req = request or TestFeishuRequest()
-        result: FeishuSendResult = await _svc().send_test_feishu(dry_run=req.dry_run)
+        svc = _svc()
+        await _ensure_initialized(svc)
+        result: FeishuSendResult = await svc.send_test_feishu(dry_run=req.dry_run)
         is_expected_dry_run = result.dry_run and (
             result.error is None or "dry-run" in result.error.lower()
         )
