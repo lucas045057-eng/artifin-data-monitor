@@ -232,16 +232,19 @@ def test_fastapi_demo_hybrid_endpoints_and_config_sanitization(tmp_path: Path) -
         run_res = client.post("/api/probes/run", json={"probe_type": "quote", "market": "CN"})
         assert run_res.status_code == 200
         assert run_res.json()["ok"] is True
+        assert run_res.json()["mode"] == "demo"
         assert run_res.json()["runs_count"] == 1
 
         alerts_res = client.get("/api/alerts?limit=10")
         assert alerts_res.status_code == 200
         assert len(alerts_res.json()["items"]) == 2
 
-        feishu_res = client.post("/api/alerts/test-feishu", json={"dry_run": True})
+        feishu_res = client.post("/api/alerts/test-feishu", json={"dry_run": False})
         assert feishu_res.status_code == 200
+        assert feishu_res.json()["ok"] is True
         assert feishu_res.json()["dry_run"] is True
-        assert feishu_res.json()["payload"]["msg_type"] == "interactive"
+        assert feishu_res.json()["error"] is None
+        assert feishu_res.json()["card_payload"]["msg_type"] == "interactive"
 
         cfg_res = client.get("/api/config")
         assert cfg_res.status_code == 200

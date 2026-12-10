@@ -29,9 +29,12 @@ export function HeaderBar({
   const overallStatus = snapshot?.overall_status ?? "ok";
   const isDemo = snapshot?.mode === "demo";
 
+  const showDemoBanner = Boolean(isDemo && snapshot && !demoBannerDismissed);
+
   return (
-    <header className="header-shell">
-      <div className="header-inner">
+    <>
+      <header className="header-shell">
+        <div className="header-inner">
         <div className="header-top">
           <div className="brand-block">
             <div className="brand-title-row">
@@ -147,8 +150,11 @@ export function HeaderBar({
             );
           })}
         </nav>
-
-        {isDemo && snapshot && !demoBannerDismissed && (
+      </div>
+    </header>
+    {(showDemoBanner || probeNotice) && (
+      <div className="notice-strip">
+        {showDemoBanner && snapshot && (
           <div className="demo-banner" role="status">
             <div className="demo-banner-body">
               <div className="demo-banner-title">
@@ -184,6 +190,7 @@ export function HeaderBar({
           </div>
         )}
       </div>
-    </header>
+    )}
+    </>
   );
 }

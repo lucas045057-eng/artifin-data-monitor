@@ -34,6 +34,9 @@ export function AlertHistoryCard({
     try {
       const res = await testFeishuAlert(false);
       setTestState({ kind: "done", response: res });
+      if (res.dry_run && Object.keys(res.card_payload).length > 0) {
+        onPreviewCard("飞书测试告警卡片（Dry-Run 预览）", res.card_payload);
+      }
     } catch (err: unknown) {
       setTestState({
         kind: "error",

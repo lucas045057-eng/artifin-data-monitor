@@ -435,7 +435,16 @@ input {
   color: var(--status-failed-text);
 }
 
-/* Demo & notice banners */
+/* Demo & notice banners (placed below sticky header so mobile keeps vertical space) */
+.notice-strip {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 10px 12px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .demo-banner {
   display: flex;
   align-items: flex-start;
@@ -716,8 +725,14 @@ input {
 /* Time slots */
 .slot-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: 1fr;
   gap: 8px;
+}
+
+@media (min-width: 520px) {
+  .slot-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .slot-card {
@@ -782,7 +797,7 @@ input {
 .slot-metrics {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
+  gap: 8px;
   padding-top: 4px;
   border-top: 1px dashed var(--border-subtle);
 }
@@ -791,6 +806,7 @@ input {
   display: block;
   font-size: 11px;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .metric-val {
@@ -798,6 +814,7 @@ input {
   font-size: 12.5px;
   font-weight: 700;
   color: var(--text-primary);
+  white-space: nowrap;
 }
 
 /* Mobile cards & chips */

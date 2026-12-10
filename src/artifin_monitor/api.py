@@ -27,6 +27,15 @@ class TestFeishuRequest(BaseModel):
     dry_run: bool = False
 
 
+class TestFeishuApiResponse(BaseModel):
+    ok: bool
+    sent: bool
+    dry_run: bool = False
+    status_code: int | None = None
+    error: str | None = None
+    card_payload: dict[str, Any]
+
+
 def _parse_market_param(value: str) -> Market | None:
     cleaned = value.strip().upper()
     if not cleaned or cleaned == "ALL":
@@ -119,6 +128,7 @@ def create_app(
         snapshot = svc.get_dashboard_snapshot(market_filter=mkt)
         return {
             "ok": True,
+            "mode": snapshot.mode,
             "runs_count": len(runs),
             "runs": [r.model_dump() for r in runs],
             "snapshot": snapshot.model_dump(),
@@ -137,12 +147,23 @@ def create_app(
             "active_count": svc.store.count_active_alerts(market=mkt),
         }
 
-    @app.post("/api/alerts/test-feishu", response_model=FeishuSendResult)
+    @app.post("/api/alerts/test-feishu", response_model=TestFeishuApiResponse)
     async def test_feishu(
         request: TestFeishuRequest | None = Body(default=None),
-    ) -> FeishuSendResult:
+    ) -> TestFeishuApiResponse:
         req = request or TestFeishuRequest()
-        return await _svc().send_test_feishu(dry_run=req.dry_run)
+        result: FeishuSendResult = await _svc().send_test_feishu(dry_run=req.dry_run)
+        is_expected_dry_run = result.dry_run and (
+            result.error is None or "dry-run" in result.error.lower()
+        )
+        return TestFeishuApiResponse(
+            ok=result.error is None or is_expected_dry_run,
+            sent=result.sent,
+            dry_run=result.dry_run,
+            status_code=result.status_code,
+            error=None if is_expected_dry_run else result.error,
+            card_payload=result.payload,
+        )
 
     @app.get("/api/config")
     async def get_config() -> dict[str, Any]:
