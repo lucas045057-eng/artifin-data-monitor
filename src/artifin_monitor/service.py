@@ -520,10 +520,10 @@ class MonitorService:
         any_demo = any(r.is_demo for r in latest.values()) if latest else not self.settings.has_api_key
         mode: Literal["live", "demo"] = "live" if self.settings.has_api_key else "demo"
         mode_reason = (
-            "Live mode: ARTI_DATA_API_KEY configured; probing data.artifin.ai and Tencent + Eastmoney dual benchmark."
+            "Live mode: ARTI_DATA_API_KEY configured; probing data.artifin.ai and Tencent + Eastmoney + Sina multi-source benchmark."
             if mode == "live"
             else (
-                "Demo+Live hybrid: ARTI_DATA_API_KEY not set; live /healthz and Tencent + Eastmoney benchmark anchor simulated probes."
+                "Demo+Live hybrid: ARTI_DATA_API_KEY not set; live /healthz and Tencent + Eastmoney + Sina benchmark anchor simulated probes."
                 if any_demo
                 else "Demo mode active."
             )

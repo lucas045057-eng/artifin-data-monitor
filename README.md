@@ -4,7 +4,7 @@
 
 ## 在线演示（H5）
 
-- **公网 H5 看板**：[https://artifin-data-monitor.vercel.app](https://artifin-data-monitor.vercel.app)（Vercel 全栈部署，接入实时 `data.artifin.ai` 接口、**腾讯财经 + 东方财富双源共识基准比对**与飞书中文卡片告警）
+- **公网 H5 看板**：[https://artifin-data-monitor.vercel.app](https://artifin-data-monitor.vercel.app)（Vercel 全栈部署，接入实时 `data.artifin.ai` 接口、**腾讯财经 + 东方财富 + 新浪财经三源共识基准比对**与飞书中文卡片告警）
 - **健康检查接口**：[https://artifin-data-monitor.vercel.app/healthz](https://artifin-data-monitor.vercel.app/healthz)
 
 ## 监控能力
@@ -12,7 +12,7 @@
 - 行情接口监控（`GET /internal/market/quote/{symbol}`、`/internal/market/realtime/cn/quote/{symbol}`、`/v1/datasets/cn_stock_call_auction/rows`）。
   - 稳定性与可用率统计（HTTP 状态码、P95 延迟、`CURRENT_PRICE_UNAVAILABLE` 错误检测）。
   - 防静默降级检测（交易时段回退到 `quote_type=delayed` 或 `eod`、非空 `fallback_reason` 或时间戳 `as_of` 停滞时标记降级）。
-  - 盘前集合竞价与开盘价准确性校验（按标的逐个精准检索 `cn_stock_call_auction`，核对 `indicative_price`、正式 `open` 价与外部双基准源——腾讯财经 `qt.gtimg.cn` + 东方财富 `push2.eastmoney.com` 的相对偏差，并检测 `source_event_time` 是否在 `09:25:00` 前提前截断）。
+  - 盘前集合竞价与开盘价准确性校验（按标的逐个精准检索 `cn_stock_call_auction`，核对 `indicative_price`、正式 `open` 价与外部三基准源——腾讯财经 `qt.gtimg.cn` + 东方财富 `push2.eastmoney.com` + 新浪财经 `hq.sinajs.cn` 的相对偏差，并检测 `source_event_time` 是否在 `09:25:00` 前提前截断）。
   - 多时间点分窗巡检（覆盖 A 股集合竞价、开盘定格、盘中连续、收盘核对，以及港股与美股盘前盘中盘后时段）。
 - 日线行情监控（`GET /internal/market/daily-bars/{symbol}`、`/v1/{cn|hk|us}/stock/{symbol}/daily`、`/internal/market/trade-calendar`）。
   - 近一个月交易日完整性审计（动态拉取官方交易日历，核对缺失交易日、`open` / `close` / `pe` / `pe_ttm` 完整率，区分停牌股与亏损股/ETF/指数的合理边界，并检查历史日期是否卡在 `finality=provisional`）。
@@ -26,7 +26,7 @@
 
 | 维度 | 处理的边界场景 | 策略与结果 |
 | :--- | :--- | :--- |
-| 双源共识与故障转移 | 腾讯财经或东方财富任一外部行情源抖动、单源错价、或港股腾讯免费源固定滞后 15 分钟 | `CompositeRefClient` 并发拉取双源，单源异常秒级无感切换；基于 `as_of` 自动优选最新源（港股自动采用东财实时价），且 2-of-3 共识机制抑制单基准异常误报 |
+| 三源共识与云端故障转移 | 腾讯财经、东方财富或新浪财经任一源抖动/海外 IP 不可达（如 Vercel 云端访问东财受限），或港股免费源固定滞后 15 分钟 | `CompositeRefClient` 并发拉取三源：单源超时秒级无感切换；基于 `as_of` 自动优选最新源（本地港股用东财实时价，云端自动转腾讯+新浪双源），且多源共识机制抑制单基准异常误报 |
 | 跨源时间戳对齐 | 港股备选源固定滞后 15 分钟、美股跨日盘外价格、或 Artifin 自身行情滞后 | 某外部源比 Artifin 落后超 120s 时自动跳过该源现价交叉比价（仍核对当日不变的 `open` 开盘价）；仅当全部定时基准源都领先超 180s 时判 `DEGRADED` |
 | 集合竞价全量核对 | 无筛选批量查询 `limit=1000` 遗漏 `600519.SH`/`300750.SZ`；上游在 `09:24:55` 提前截断抓取 | 改为按标的参数并发检索并自动降级批量兜底；同时校验 `source_event_time` 是否早于 `09:25:00` 撮合定格并给出根因提示 |
 | 静默降级精准识别 | `data.artifin.ai` 盘中 `quote_type=delayed` 但同时标注 `freshness_status=current` 且 `delay_minutes=0`、`as_of` 秒级新鲜 | 区分“已核验的实时快照”与“真滞后/无回执降级”；若上游声明 `freshness_status=stale/expired` 或无 `current` 且回退 `eod`，立刻判 `DEGRADED` |

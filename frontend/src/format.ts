@@ -51,10 +51,14 @@ export const PROBE_TYPE_LABEL: Record<ProbeType, string> = {
 export function refSourceLabel(source: string | null): string {
   if (!source) return "参考价";
   const norm = source.toLowerCase();
+  if (norm === "tencent+eastmoney+sina") return "三源(腾讯+东财+新浪)";
   if (norm === "tencent+eastmoney") return "双源(腾讯+东财)";
   if (norm === "eastmoney+tencent") return "双源(东财+腾讯)";
+  if (norm === "tencent+sina") return "双源(腾讯+新浪)";
+  if (norm === "eastmoney+sina") return "双源(东财+新浪)";
   if (norm === "eastmoney") return "东方财富";
   if (norm === "tencent") return "腾讯财经";
+  if (norm === "sina") return "新浪财经";
   return source;
 }
 

@@ -333,9 +333,13 @@ def evaluate_quote_sample(
             if not is_pre_open_no_trade:
                 abs_price_diff = abs(price_diff_pct)
                 src_label = (
-                    f"双源基准({ref_source})"
-                    if len(diffs) >= 2
-                    else (best_peer.source or ref_source or "参考源")
+                    f"三源基准({ref_source})"
+                    if len(diffs) >= 3
+                    else (
+                        f"双源基准({ref_source})"
+                        if len(diffs) == 2
+                        else (best_peer.source or ref_source or "参考源")
+                    )
                 )
                 if abs_price_diff > thresholds.price_diff_pct_limit * 2:
                     status = escalate_status(status, ProbeStatus.FAILED)
@@ -373,9 +377,13 @@ def evaluate_quote_sample(
         if not is_pre_open_no_trade:
             abs_open_diff = abs(open_diff_pct)
             open_src_label = (
-                f"双源基准({ref_source})"
-                if len(open_diffs) >= 2
-                else (best_open_peer.source or ref_source or "参考源")
+                f"三源基准({ref_source})"
+                if len(open_diffs) >= 3
+                else (
+                    f"双源基准({ref_source})"
+                    if len(open_diffs) == 2
+                    else (best_open_peer.source or ref_source or "参考源")
+                )
             )
             if abs_open_diff > thresholds.open_diff_pct_limit * 2:
                 status = escalate_status(status, ProbeStatus.FAILED)

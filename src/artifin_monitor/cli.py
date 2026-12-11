@@ -14,6 +14,7 @@ from artifin_monitor.clients.artifin import ArtifinClient
 from artifin_monitor.clients.reference import (
     CompositeRefClient,
     EastmoneyRefClient,
+    SinaRefClient,
     TencentRefClient,
 )
 from artifin_monitor.config import AppSettings, load_monitor_config
@@ -165,8 +166,9 @@ async def _cmd_probe_live(_args: argparse.Namespace) -> int:
 
     timeout = config.thresholds.quote_timeout_seconds
     async with (
-        TencentRefClient(timeout=min(timeout, 6.0)) as tc_client,
-        EastmoneyRefClient(timeout=min(timeout, 6.0)) as em_client,
+        TencentRefClient(timeout=min(timeout, 5.0)) as tc_client,
+        EastmoneyRefClient(timeout=min(timeout, 3.0)) as em_client,
+        SinaRefClient(timeout=min(timeout, 4.0)) as sn_client,
     ):
         t0 = _time.perf_counter()
         try:
@@ -191,6 +193,18 @@ async def _cmd_probe_live(_args: argparse.Namespace) -> int:
                 )
         except Exception as exc:
             print(f"\nEastmoney Push2 Benchmark: FAIL ({exc})")
+
+        t2 = _time.perf_counter()
+        try:
+            sn_quotes = await sn_client.fetch_for_markets(config.markets)
+            sn_ms = (_time.perf_counter() - t2) * 1000.0
+            print(f"\nSina Finance Benchmark: {len(sn_quotes)} symbols fetched ({sn_ms:.1f}ms)")
+            for sym, q in sn_quotes.items():
+                print(
+                    f"  [OK  ] {q.market.value} {sym:10} price={q.price} open={q.open} as_of={q.as_of}"
+                )
+        except Exception as exc:
+            print(f"\nSina Finance Benchmark: FAIL ({exc})")
 
     async with CompositeRefClient(timeout=min(timeout, 6.0)) as comp_client:
         try:

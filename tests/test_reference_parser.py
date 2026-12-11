@@ -6,9 +6,12 @@ import pytest
 from artifin_monitor.clients.reference import (
     CompositeRefClient,
     EastmoneyRefClient,
+    SinaRefClient,
     TencentRefClient,
     infer_eastmoney_secid,
+    infer_sina_code,
     parse_eastmoney_payload,
+    parse_sina_payload,
     parse_tencent_payload,
 )
 from artifin_monitor.models import Market
@@ -273,6 +276,7 @@ async def test_composite_ref_client_failover_freshest_hk_and_dual_merge() -> Non
     comp = CompositeRefClient(
         tencent=TencentRefClient(transport=httpx.MockTransport(tc_handler)),
         eastmoney=EastmoneyRefClient(transport=httpx.MockTransport(em_handler)),
+        sina=SinaRefClient(transport=httpx.MockTransport(lambda _r: httpx.Response(503, text="disabled"))),
     )
     code_map = {
         "sh600519": ("600519.SH", Market.CN),
@@ -298,5 +302,190 @@ async def test_composite_ref_client_failover_freshest_hk_and_dual_merge() -> Non
         failover_tc = await comp.fetch_quotes(code_map)
         assert failover_tc["600519.SH"].source == "tencent"
         assert failover_tc["600519.SH"].price == 1530.50
+    finally:
+        await comp.aclose()
+
+
+def test_parse_sina_payload_cn_hk_us() -> None:
+    assert infer_sina_code("600519.SH", Market.CN, "sh600519") == "sh600519"
+    assert infer_sina_code("00700.HK", Market.HK, "hk00700") == "hk00700"
+    assert infer_sina_code("AAPL", Market.US, "usAAPL") == "gb_aapl"
+
+    us_fields = [""] * 38
+    us_fields[0] = "苹果"
+    us_fields[1] = "341.4300"
+    us_fields[3] = "2026-12-11 11:33:28"  # Beijing-time extended quote (must NOT override parts[25])
+    us_fields[5] = "348.2000"
+    us_fields[6] = "351.7800"
+    us_fields[7] = "340.8700"
+    us_fields[14] = "37.890000"
+    us_fields[25] = "Dec 10 04:00PM EST"
+    us_fields[26] = "352.2700"
+    us_fields[29] = "2026"
+
+    cn_fields = [""] * 34
+    cn_fields[0] = "贵州茅台"
+    cn_fields[1] = "1538.680"
+    cn_fields[2] = "1525.520"
+    cn_fields[3] = "1533.410"
+    cn_fields[4] = "1538.680"
+    cn_fields[5] = "1510.600"
+    cn_fields[30] = "2026-12-11"
+    cn_fields[31] = "11:30:00"
+
+    hk_fields = [""] * 19
+    hk_fields[0] = "TENCENT"
+    hk_fields[1] = "腾讯控股"
+    hk_fields[2] = "345.800"
+    hk_fields[3] = "349.400"
+    hk_fields[4] = "346.600"
+    hk_fields[5] = "339.200"
+    hk_fields[6] = "341.600"
+    hk_fields[17] = "2026/12/11"
+    hk_fields[18] = "11:07"
+
+    raw_text = "\n".join(
+        [
+            f'var hq_str_sh600519="{",".join(cn_fields)}";',
+            f'var hq_str_hk00700="{",".join(hk_fields)}";',
+            f'var hq_str_gb_aapl="{",".join(us_fields)}";',
+        ]
+    )
+    sina_map = {
+        "sh600519": ("600519.SH", Market.CN),
+        "hk00700": ("00700.HK", Market.HK),
+        "gb_aapl": ("AAPL", Market.US),
+    }
+    parsed = parse_sina_payload(raw_text, sina_map, "2026-12-11T03:33:00+00:00")
+    assert set(parsed.keys()) == {"600519.SH", "00700.HK", "AAPL"}
+    assert parsed["600519.SH"].source == "sina"
+    assert parsed["600519.SH"].price == 1533.41
+    assert parsed["600519.SH"].as_of == "2026-12-11T11:30:00+08:00"
+    assert parsed["00700.HK"].price == 341.6
+    assert parsed["00700.HK"].as_of == "2026-12-11T11:07:00+08:00"
+    assert parsed["AAPL"].price == 341.43
+    assert parsed["AAPL"].prev_close == 352.27
+    assert parsed["AAPL"].pe == 37.89
+    assert parsed["AAPL"].as_of == "2026-12-10T16:00:00-05:00"
+
+
+@pytest.mark.asyncio
+async def test_composite_ref_client_3source_merge_and_cloud_failover() -> None:
+    tc_body = "\n".join(
+        [
+            _make_tencent_line(
+                "sh600519",
+                name="贵州茅台",
+                price="1533.41",
+                prev_close="1525.52",
+                open_p="1538.68",
+                as_of="20261211113000",
+                high="1538.68",
+                low="1510.60",
+                pe="23.2",
+            ),
+            _make_tencent_line(
+                "hk00700",
+                name="腾讯控股",
+                price="341.60",
+                prev_close="349.40",
+                open_p="345.80",
+                as_of="2026/12/11 11:15:00",
+                high="346.60",
+                low="339.20",
+                pe="21.5",
+            ),
+        ]
+    )
+    em_payload = {
+        "data": {
+            "diff": [
+                {
+                    "f13": 1,
+                    "f12": "600519",
+                    "f14": "贵州茅台",
+                    "f2": 1533.41,
+                    "f17": 1538.68,
+                    "f18": 1525.52,
+                    "f15": 1538.68,
+                    "f16": 1510.60,
+                    "f124": 1796959800,  # 2026-12-11 11:30:00+08:00
+                },
+                {
+                    "f13": 116,
+                    "f12": "00700",
+                    "f14": "腾讯控股",
+                    "f2": 343.80,
+                    "f17": 345.80,
+                    "f18": 349.40,
+                    "f15": 346.60,
+                    "f16": 339.20,
+                    "f124": 1796959810,  # 2026-12-11 11:30:10+08:00 real-time
+                },
+            ]
+        }
+    }
+    cn_fields = [""] * 34
+    cn_fields[0], cn_fields[1], cn_fields[2], cn_fields[3], cn_fields[4], cn_fields[5] = (
+        "贵州茅台", "1538.68", "1525.52", "1533.41", "1538.68", "1510.60"
+    )
+    cn_fields[30], cn_fields[31] = "2026-12-11", "11:30:00"
+    hk_fields = [""] * 19
+    hk_fields[1], hk_fields[2], hk_fields[3], hk_fields[4], hk_fields[5], hk_fields[6] = (
+        "腾讯控股", "345.80", "349.40", "346.60", "339.20", "341.60"
+    )
+    hk_fields[17], hk_fields[18] = "2026/12/11", "11:15"
+    sina_body = "\n".join(
+        [
+            f'var hq_str_sh600519="{",".join(cn_fields)}";',
+            f'var hq_str_hk00700="{",".join(hk_fields)}";',
+        ]
+    )
+
+    state = {"tc_fail": False, "em_fail": False}
+
+    def tc_handler(_req: httpx.Request) -> httpx.Response:
+        if state["tc_fail"]:
+            return httpx.Response(503, text="tc down")
+        return httpx.Response(200, content=tc_body.encode("gb18030"))
+
+    def em_handler(_req: httpx.Request) -> httpx.Response:
+        if state["em_fail"]:
+            raise httpx.ReadTimeout("em blocked")
+        return httpx.Response(200, json=em_payload)
+
+    def sn_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sina_body.encode("gb18030"))
+
+    comp = CompositeRefClient(
+        tencent=TencentRefClient(transport=httpx.MockTransport(tc_handler)),
+        eastmoney=EastmoneyRefClient(transport=httpx.MockTransport(em_handler)),
+        sina=SinaRefClient(transport=httpx.MockTransport(sn_handler)),
+    )
+    code_map = {
+        "sh600519": ("600519.SH", Market.CN),
+        "hk00700": ("00700.HK", Market.HK),
+    }
+    try:
+        # 1. All 3 healthy -> CN gets 3-source label, HK gets real-time eastmoney (still keeps 3 peers)
+        res_all = await comp.fetch_quotes(code_map)
+        assert res_all["600519.SH"].source == "tencent+eastmoney+sina"
+        assert len(res_all["600519.SH"].peers) == 3
+        assert res_all["00700.HK"].source == "eastmoney"
+        assert res_all["00700.HK"].price == 343.80
+        assert len(res_all["00700.HK"].peers) == 3
+
+        # 2. Eastmoney times out (Vercel overseas cloud IP) -> CN/HK keep dual-source tencent+sina
+        state["em_fail"] = True
+        res_cloud = await comp.fetch_quotes(code_map)
+        assert res_cloud["600519.SH"].source == "tencent+sina"
+        assert len(res_cloud["600519.SH"].peers) == 2
+        assert res_cloud["00700.HK"].source == "tencent+sina"
+
+        # 3. Both Tencent and Eastmoney fail -> seamless failover to Sina alone
+        state["tc_fail"] = True
+        res_sina = await comp.fetch_quotes(code_map)
+        assert res_sina["600519.SH"].source == "sina"
+        assert res_sina["600519.SH"].price == 1533.41
     finally:
         await comp.aclose()
