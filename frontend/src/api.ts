@@ -414,7 +414,7 @@ export async function fetchDashboard(
 export async function runProbes(market: MarketFilter): Promise<ProbeRunResponse> {
   const raw = await requestJson("/api/probes/run", {
     method: "POST",
-    body: JSON.stringify({ probe_type: "all", market }),
+    body: JSON.stringify({ probe_type: "all", market, notify: false }),
   });
   return parseProbeRunResponse(raw);
 }

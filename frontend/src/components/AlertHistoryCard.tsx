@@ -177,7 +177,7 @@ export function AlertHistoryCard({
                           推送失败: {alert.feishu_error}
                         </span>
                       ) : (
-                        <span className="delivery-local">未推送（本地留档）</span>
+                        <span className="delivery-local">仅页面留档（定时巡检自动推飞书）</span>
                       )}
                     </div>
 

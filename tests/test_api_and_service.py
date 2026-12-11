@@ -789,3 +789,112 @@ async def test_global_healthz_outage_suppresses_cascading_alert_storm(tmp_path: 
         assert "平台状态" in feishu_sent[0]["card"]["header"]["title"]["content"]
     finally:
         await svc.aclose()
+
+
+def test_cold_dashboard_view_and_ui_refresh_never_spam_feishu(tmp_path: Path) -> None:
+    def failing_artifin(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/healthz":
+            return httpx.Response(200, json={"status": "ok"})
+        if p in {"/data-status", "/internal/market/data-quality"}:
+            return httpx.Response(200, json={"ok": True, "data": []})
+        if p.startswith("/internal/market/quote/"):
+            return httpx.Response(
+                503,
+                json={"error": {"code": "CURRENT_PRICE_UNAVAILABLE", "message": "down"}},
+            )
+        if p == "/v1/datasets/cn_stock_call_auction/rows":
+            return httpx.Response(200, json={"items": []})
+        if p == "/internal/market/trade-calendar":
+            return httpx.Response(200, json={"ok": True, "data": ["2026-12-09", "2026-12-10"]})
+        if p.startswith("/internal/market/daily-bars/"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "data": [
+                        {
+                            "trade_date": "2026-12-09",
+                            "open": 100.0,
+                            "high": 102.0,
+                            "low": 99.0,
+                            "close": 101.0,
+                            "pe": 20.0,
+                            "finality": "final",
+                            "ingested_at": "2026-12-09T15:30:00+08:00",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    def _build_cold_client(db_name: str, feishu_calls: list[dict[str, object]]) -> tuple[TestClient, MonitorService]:
+        settings = AppSettings(
+            arti_data_base_url="https://data.artifin.ai",
+            arti_data_api_key="arti_ak_live",
+            feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test",
+            monitor_config_path=_CONFIG_PATH,
+            sqlite_db_path=str(tmp_path / db_name),
+            enable_scheduler=False,
+        )
+        svc = MonitorService(
+            settings,
+            artifin_client=ArtifinClient(
+                "https://data.artifin.ai",
+                "arti_ak_live",
+                transport=httpx.MockTransport(failing_artifin),
+            ),
+            ref_client=TencentRefClient(transport=_tencent_mock_transport()),
+            notifier=FeishuNotifier(
+                webhook_url=settings.feishu_webhook_url,
+                transport=httpx.MockTransport(
+                    lambda req: (
+                        feishu_calls.append(json.loads(req.content.decode("utf-8"))),
+                        httpx.Response(200, json={"code": 0}),
+                    )[1]
+                ),
+            ),
+        )
+        return TestClient(create_app(settings, service=svc, init_on_startup=False)), svc
+
+    # 1. Cold GET /api/dashboard and UI refresh (notify=false) dispatch 0 Feishu cards, while keeping alert history
+    calls_ui: list[dict[str, object]] = []
+    client_ui, svc_ui = _build_cold_client("cold_ui.db", calls_ui)
+    with client_ui as client:
+        dash = client.get("/api/dashboard")
+        assert dash.status_code == 200
+        dash_body = dash.json()
+        assert len(calls_ui) == 0
+        assert len(dash_body["alerts"]) >= 1
+        assert all(a["feishu_sent"] is False for a in dash_body["alerts"])
+        assert all(a["card_payload"] for a in dash_body["alerts"])
+
+        ui_refresh = client.post(
+            "/api/probes/run",
+            json={"probe_type": "quote", "market": "CN", "notify": False},
+        )
+        assert ui_refresh.status_code == 200
+        assert len(calls_ui) == 0
+    svc_ui.store.close()
+
+    # 2. Explicit test-feishu on a fresh cold container sends ONLY the 1 test card (zero hydration spam)
+    calls_test: list[dict[str, object]] = []
+    client_test, svc_test = _build_cold_client("cold_test.db", calls_test)
+    with client_test as client:
+        test_res = client.post("/api/alerts/test-feishu", json={"dry_run": False})
+        assert test_res.status_code == 200
+        assert test_res.json()["sent"] is True
+        assert len(calls_test) == 1
+    svc_test.store.close()
+
+    # 3. Scheduled cron POST /api/probes/run with notify=true still dispatches Feishu alerts
+    calls_cron: list[dict[str, object]] = []
+    client_cron, svc_cron = _build_cold_client("cold_cron.db", calls_cron)
+    with client_cron as client:
+        cron_res = client.post(
+            "/api/probes/run",
+            json={"probe_type": "quote", "market": "CN", "notify": True},
+        )
+        assert cron_res.status_code == 200
+        assert len(calls_cron) == 1
+    svc_cron.store.close()

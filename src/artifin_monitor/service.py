@@ -128,15 +128,15 @@ class MonitorService:
         if self._owns_store:
             self.store.close()
 
-    async def ensure_initial_data(self) -> None:
+    async def ensure_initial_data(self, *, notify: bool = True) -> None:
         self.store.prune_old_runs(keep_days=60)
         if self.settings.has_api_key:
             self.store.clear_demo_state()
             if not self.store.has_any_runs(is_demo=False):
-                await self.run_probes()
+                await self.run_probes(notify=notify)
             return
         if not self.store.has_any_runs():
-            await self.run_probes()
+            await self.run_probes(notify=notify)
 
     async def run_probes(
         self,
@@ -144,6 +144,7 @@ class MonitorService:
         probe_type: ProbeType | Literal["all"] | None = None,
         market: Market | None = None,
         now_utc: datetime | None = None,
+        notify: bool = True,
     ) -> list[ProbeRunRecord]:
         async with self._run_lock:
             utc_now = now_utc or datetime.now(timezone.utc)
@@ -212,13 +213,15 @@ class MonitorService:
             for run in all_runs:
                 if global_outage and run.probe_type != ProbeType.PLATFORM_STATUS:
                     continue
-                await self._evaluate_and_dispatch_alert(run, utc_now)
+                await self._evaluate_and_dispatch_alert(run, utc_now, notify=notify)
             return all_runs
 
     async def _evaluate_and_dispatch_alert(
         self,
         run: ProbeRunRecord,
         now_utc: datetime,
+        *,
+        notify: bool = True,
     ) -> None:
         market_label = run.market.value if run.market else "ALL"
         alert_key = f"{run.probe_type.value}:{market_label}"
@@ -258,20 +261,28 @@ class MonitorService:
             occurred_at=run.checked_at,
             is_demo=run.is_demo,
         )
-        send_res = await self.notifier.send_card(card)
-        if send_res.sent or not self.notifier.is_configured:
-            self.store.upsert_alert_state(decision.next_state, is_demo=run.is_demo)
+        if notify:
+            send_res = await self.notifier.send_card(card)
+            feishu_sent = send_res.sent
+            feishu_error = send_res.error
+            if send_res.sent or not self.notifier.is_configured:
+                self.store.upsert_alert_state(decision.next_state, is_demo=run.is_demo)
+            else:
+                retry_state = AlertState(
+                    alert_key=alert_key,
+                    phase=current.phase if current else "ok",
+                    severity=current.severity if current else None,
+                    consecutive_failures=decision.next_state.consecutive_failures,
+                    last_alerted_at=current.last_alerted_at if current else None,
+                    last_status=decision.next_state.last_status,
+                    updated_at=decision.next_state.updated_at,
+                )
+                self.store.upsert_alert_state(retry_state, is_demo=run.is_demo)
         else:
-            retry_state = AlertState(
-                alert_key=alert_key,
-                phase=current.phase if current else "ok",
-                severity=current.severity if current else None,
-                consecutive_failures=decision.next_state.consecutive_failures,
-                last_alerted_at=current.last_alerted_at if current else None,
-                last_status=decision.next_state.last_status,
-                updated_at=decision.next_state.updated_at,
-            )
-            self.store.upsert_alert_state(retry_state, is_demo=run.is_demo)
+            feishu_sent = False
+            feishu_error = None
+            self.store.upsert_alert_state(decision.next_state, is_demo=run.is_demo)
+
         self.store.save_alert_record(
             AlertRecord(
                 id=uuid.uuid4().hex[:12],
@@ -283,8 +294,8 @@ class MonitorService:
                 title=title,
                 summary=run.summary,
                 issues=run.issues,
-                feishu_sent=send_res.sent,
-                feishu_error=send_res.error,
+                feishu_sent=feishu_sent,
+                feishu_error=feishu_error,
                 card_payload=card,
                 created_at=run.checked_at,
             )

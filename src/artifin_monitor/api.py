@@ -23,6 +23,7 @@ from artifin_monitor.service import MonitorService
 class RunProbesRequest(BaseModel):
     probe_type: str = "all"
     market: str = "ALL"
+    notify: bool = True
 
 
 class TestFeishuRequest(BaseModel):
@@ -112,7 +113,7 @@ def create_app(
         is_demo_filter = False if svc.settings.has_api_key else None
         has_runs = await asyncio.to_thread(svc.store.has_any_runs, is_demo=is_demo_filter)
         if not has_runs:
-            await svc.ensure_initial_data()
+            await svc.ensure_initial_data(notify=False)
 
     def _verify_mutation_request(request: Request) -> None:
         content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -159,7 +160,11 @@ def create_app(
         mkt = _parse_market_param(req.market)
         probe = _parse_probe_param(req.probe_type)
         svc = _svc()
-        runs = await svc.run_probes(probe_type=probe or "all", market=mkt)
+        runs = await svc.run_probes(
+            probe_type=probe or "all",
+            market=mkt,
+            notify=req.notify,
+        )
         snapshot = await asyncio.to_thread(svc.get_dashboard_snapshot, mkt)
         return {
             "ok": True,

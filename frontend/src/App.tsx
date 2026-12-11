@@ -291,7 +291,7 @@ export function App() {
                     01 · 行情接口观测（稳定性 · 盘前竞价 · 分时段）
                   </h2>
                   <p className="section-heading-desc">
-                    对照外部腾讯财经核对盘前竞价与盘中最新价偏差，识别静默降级与超时。
+                    对照外部多源行情（腾讯 / 东财 / 新浪）核对盘前竞价与盘中最新价偏差，识别静默降级与超时。
                   </p>
                 </div>
                 <QuoteMonitorCard

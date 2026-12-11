@@ -81,7 +81,7 @@ jobs:
             local mkt="$2"
             local out="$3"
             local payload
-            payload=$(printf '{"probe_type":"%s","market":"%s"}' "$pt" "$mkt")
+            payload=$(printf '{"probe_type":"%s","market":"%s","notify":true}' "$pt" "$mkt")
             echo "Running probe_type=$pt market=$mkt against $BASE_URL ..."
             curl -fsS -m 55 -X POST "$BASE_URL/api/probes/run" \
               -H "Content-Type: application/json" \
