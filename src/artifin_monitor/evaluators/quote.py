@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -31,6 +32,13 @@ _STATUS_RANK: dict[ProbeStatus, int] = {
     ProbeStatus.DEGRADED: 1,
     ProbeStatus.FAILED: 2,
 }
+
+_SUSPENDED_SECURITY_STATUSES = frozenset({"suspended", "halted", "paused", "trading_halt"})
+_STALE_FRESHNESS_STATUSES = frozenset({"stale", "expired", "degraded"})
+
+
+def _is_finite_num(value: float | None) -> bool:
+    return value is not None and math.isfinite(value)
 
 
 def escalate_status(current: ProbeStatus, candidate: ProbeStatus) -> ProbeStatus:
@@ -145,68 +153,189 @@ def evaluate_quote_sample(
             f"请求延迟偏慢：{fetch_result.latency_ms:.0f}ms > {thresholds.quote_latency_warn_ms}ms"
         )
 
-    if quote.price is None or quote.price <= 0:
+    price_valid = _is_finite_num(quote.price) and quote.price is not None and quote.price > 0
+    if not price_valid:
         status = escalate_status(status, ProbeStatus.FAILED)
-        issues.append("最新价缺失或非正数")
+        issues.append("最新价缺失、非数值或非正数")
 
-    if is_active_session:
+    for field_name, val in (("开盘价", quote.open), ("最高价", quote.high), ("最低价", quote.low)):
+        if val is not None and not math.isfinite(val):
+            status = escalate_status(status, ProbeStatus.FAILED)
+            issues.append(f"{field_name}非有限数值 (NaN/Inf)")
+
+    has_hl = (
+        _is_finite_num(quote.high)
+        and _is_finite_num(quote.low)
+        and quote.high is not None
+        and quote.low is not None
+        and quote.high > 0
+        and quote.low > 0
+    )
+    if has_hl and quote.low is not None and quote.high is not None:
+        if quote.low > quote.high:
+            status = escalate_status(status, ProbeStatus.FAILED)
+            issues.append("高低价倒挂：low > high")
+        else:
+            if price_valid and quote.price is not None and (
+                quote.price > quote.high * 1.0001 or quote.price < quote.low * 0.9999
+            ):
+                status = escalate_status(status, ProbeStatus.FAILED)
+                issues.append("最新价越界：不在当日 [low, high] 区间")
+            if (
+                _is_finite_num(quote.open)
+                and quote.open is not None
+                and quote.open > 0
+                and (quote.open > quote.high * 1.0001 or quote.open < quote.low * 0.9999)
+            ):
+                status = escalate_status(status, ProbeStatus.FAILED)
+                issues.append("开盘价越界：不在当日 [low, high] 区间")
+
+    is_pre_open = time_slot.endswith(("_call_auction", "_pre_open", "_pre_market"))
+    fallback_norm = (quote.fallback_reason or "").strip()
+    is_pre_open_no_trade = is_pre_open and "no_trade_yet" in fallback_norm.lower()
+    security_status_norm = (quote.security_status or "").strip().lower()
+    is_suspended = security_status_norm in _SUSPENDED_SECURITY_STATUSES or (
+        is_active_session
+        and not is_pre_open
+        and (quote.open is None or not math.isfinite(quote.open) or quote.open <= 0)
+        and ref_quote is not None
+        and ref_quote.open is None
+        and price_valid
+        and quote.price is not None
+        and quote.prev_close is not None
+        and math.isfinite(quote.prev_close)
+        and abs(quote.price - quote.prev_close) < 1e-6
+    )
+
+    as_of_dt = _parse_iso_timestamp(quote.as_of, _MARKET_TZ[market])
+    ref_as_of_dt = _parse_iso_timestamp(ref_quote.as_of, _MARKET_TZ[market]) if ref_quote else None
+    ref_behind_seconds = (
+        (as_of_dt - ref_as_of_dt).total_seconds()
+        if (as_of_dt is not None and ref_as_of_dt is not None)
+        else None
+    )
+
+    if is_active_session and not is_pre_open_no_trade and not is_suspended:
         quote_type_norm = (quote.quote_type or "").strip().lower()
-        if quote_type_norm in {"delayed", "eod"}:
+        freshness_norm = (quote.freshness_status or "").strip().lower()
+
+        if freshness_norm in _STALE_FRESHNESS_STATUSES:
+            status = escalate_status(status, ProbeStatus.DEGRADED)
+            issues.append(f"上游标记数据陈旧：freshness_status={quote.freshness_status}")
+
+        age_seconds = (utc_now - as_of_dt).total_seconds() if as_of_dt is not None else None
+        verified_current_delayed = (
+            quote_type_norm == "delayed"
+            and freshness_norm == "current"
+            and quote.delay_minutes == 0
+            and not fallback_norm
+            and age_seconds is not None
+            and age_seconds <= thresholds.quote_stale_seconds
+        )
+        if quote_type_norm == "eod" or (quote_type_norm == "delayed" and not verified_current_delayed):
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(f"静默降级：在 {time_slot} 时段返回 quote_type={quote.quote_type}")
 
-        if quote.fallback_reason and quote.fallback_reason.strip():
+        if fallback_norm:
             status = escalate_status(status, ProbeStatus.DEGRADED)
-            issues.append(f"已触发兜底回退：{quote.fallback_reason.strip()}")
+            issues.append(f"已触发兜底回退：{fallback_norm}")
 
         max_delay_minutes = thresholds.quote_stale_seconds / 60.0
-        if quote.delay_minutes is not None and quote.delay_minutes > max_delay_minutes:
+        if (
+            quote.delay_minutes is not None
+            and math.isfinite(quote.delay_minutes)
+            and quote.delay_minutes > max_delay_minutes
+        ):
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(f"行情延迟 {quote.delay_minutes:.1f} 分钟")
 
-        as_of_dt = _parse_iso_timestamp(quote.as_of, _MARKET_TZ[market])
-        if as_of_dt is not None:
-            age_seconds = (utc_now - as_of_dt).total_seconds()
-            if age_seconds > thresholds.quote_stale_seconds:
-                status = escalate_status(status, ProbeStatus.DEGRADED)
-                issues.append(
-                    f"行情时间戳过旧：as_of 已滞后 {int(age_seconds)} 秒 > {thresholds.quote_stale_seconds} 秒"
-                )
+        if age_seconds is not None and age_seconds > thresholds.quote_stale_seconds:
+            status = escalate_status(status, ProbeStatus.DEGRADED)
+            issues.append(
+                f"行情时间戳过旧：as_of 已滞后 {int(age_seconds)} 秒 > {thresholds.quote_stale_seconds} 秒"
+            )
 
-        is_pre_open = time_slot.endswith(("_call_auction", "_pre_open", "_pre_market"))
-        if not is_pre_open and (quote.open is None or quote.open <= 0):
+        if not is_pre_open and (
+            quote.open is None or not math.isfinite(quote.open) or quote.open <= 0
+        ):
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(f"在 {time_slot} 交易时段开盘价缺失或非正数")
 
-    price_diff_pct: float | None = None
-    if quote.price is not None and quote.price > 0 and ref_price is not None and ref_price > 0:
-        price_diff_pct = _pct_diff(quote.price, ref_price)
-        abs_price_diff = abs(price_diff_pct)
-        if abs_price_diff > thresholds.price_diff_pct_limit * 2:
-            status = escalate_status(status, ProbeStatus.FAILED)
-            issues.append(
-                f"与 {ref_source} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit * 2:.2f}%"
-            )
-        elif abs_price_diff > thresholds.price_diff_pct_limit:
+        if (
+            not is_pre_open
+            and ref_behind_seconds is not None
+            and ref_behind_seconds < -thresholds.quote_stale_seconds
+        ):
             status = escalate_status(status, ProbeStatus.DEGRADED)
-            issues.append(
-                f"与 {ref_source} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit:.2f}%"
+            issues.append(f"相对外部基准滞后 {int(-ref_behind_seconds)} 秒")
+
+    if (
+        price_valid
+        and quote.price is not None
+        and _is_finite_num(quote.prev_close)
+        and quote.prev_close is not None
+        and quote.prev_close > 0
+    ):
+        move_pct = abs((quote.price - quote.prev_close) / quote.prev_close) * 100.0
+        if move_pct > 50.0:
+            ref_confirms_extreme = bool(
+                ref_quote
+                and _is_finite_num(ref_quote.price)
+                and _is_finite_num(ref_quote.prev_close)
+                and ref_quote.price is not None
+                and ref_quote.prev_close is not None
+                and ref_quote.prev_close > 0
+                and abs((ref_quote.price - ref_quote.prev_close) / ref_quote.prev_close) * 100.0 > 30.0
             )
+            if not ref_confirms_extreme:
+                status = escalate_status(status, ProbeStatus.FAILED)
+                issues.append(f"单日涨跌极端跳变 {move_pct:.1f}%（疑似单位错乱或未复权异常）")
+
+    benchmark_is_stale = ref_behind_seconds is not None and ref_behind_seconds > 120.0
+    price_diff_pct: float | None = None
+    if (
+        price_valid
+        and quote.price is not None
+        and ref_price is not None
+        and math.isfinite(ref_price)
+        and ref_price > 0
+    ):
+        price_diff_pct = _pct_diff(quote.price, ref_price)
+        if not is_pre_open_no_trade and not benchmark_is_stale:
+            abs_price_diff = abs(price_diff_pct)
+            if abs_price_diff > thresholds.price_diff_pct_limit * 2:
+                status = escalate_status(status, ProbeStatus.FAILED)
+                issues.append(
+                    f"与 {ref_source} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit * 2:.2f}%"
+                )
+            elif abs_price_diff > thresholds.price_diff_pct_limit:
+                status = escalate_status(status, ProbeStatus.DEGRADED)
+                issues.append(
+                    f"与 {ref_source} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit:.2f}%"
+                )
 
     open_diff_pct: float | None = None
-    if quote.open is not None and quote.open > 0 and ref_open is not None and ref_open > 0:
+    if (
+        _is_finite_num(quote.open)
+        and quote.open is not None
+        and quote.open > 0
+        and ref_open is not None
+        and math.isfinite(ref_open)
+        and ref_open > 0
+    ):
         open_diff_pct = _pct_diff(quote.open, ref_open)
-        abs_open_diff = abs(open_diff_pct)
-        if abs_open_diff > thresholds.open_diff_pct_limit * 2:
-            status = escalate_status(status, ProbeStatus.FAILED)
-            issues.append(
-                f"与 {ref_source} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit * 2:.2f}%"
-            )
-        elif abs_open_diff > thresholds.open_diff_pct_limit:
-            status = escalate_status(status, ProbeStatus.DEGRADED)
-            issues.append(
-                f"与 {ref_source} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit:.2f}%"
-            )
+        if not is_pre_open_no_trade:
+            abs_open_diff = abs(open_diff_pct)
+            if abs_open_diff > thresholds.open_diff_pct_limit * 2:
+                status = escalate_status(status, ProbeStatus.FAILED)
+                issues.append(
+                    f"与 {ref_source} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit * 2:.2f}%"
+                )
+            elif abs_open_diff > thresholds.open_diff_pct_limit:
+                status = escalate_status(status, ProbeStatus.DEGRADED)
+                issues.append(
+                    f"与 {ref_source} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit:.2f}%"
+                )
 
     return QuoteCheckItem(
         symbol=symbol_cfg.symbol,

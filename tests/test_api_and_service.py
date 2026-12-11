@@ -753,3 +753,39 @@ def test_lazy_serverless_startup_mode(tmp_path: Path) -> None:
         assert service.store.has_any_runs()
         assert len(dash.json()["quote_checks"]) == 11
     service.store.close()
+
+
+@pytest.mark.asyncio
+async def test_global_healthz_outage_suppresses_cascading_alert_storm(tmp_path: Path) -> None:
+    feishu_sent: list[dict[str, object]] = []
+
+    def outage_artifin(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"detail": "platform down"})
+
+    def feishu_handler(request: httpx.Request) -> httpx.Response:
+        feishu_sent.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"code": 0})
+
+    settings = AppSettings(
+        arti_data_base_url="https://data.artifin.ai",
+        arti_data_api_key="arti_ak_live",
+        feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test",
+        monitor_config_path=_CONFIG_PATH,
+        sqlite_db_path=str(tmp_path / "storm.db"),
+        enable_scheduler=False,
+    )
+    svc = MonitorService(
+        settings,
+        artifin_client=ArtifinClient("https://data.artifin.ai", "arti_ak_live", transport=httpx.MockTransport(outage_artifin)),
+        ref_client=TencentRefClient(transport=_tencent_mock_transport()),
+        notifier=FeishuNotifier(webhook_url=settings.feishu_webhook_url, transport=httpx.MockTransport(feishu_handler)),
+    )
+    try:
+        now = datetime(2026, 12, 10, 2, 30, tzinfo=timezone.utc)
+        runs = await svc.run_probes(now_utc=now)
+        assert len(runs) > 1
+        # Only 1 root platform_status P1 alert should fire during global /healthz outage
+        assert len(feishu_sent) == 1
+        assert "平台状态" in feishu_sent[0]["card"]["header"]["title"]["content"]
+    finally:
+        await svc.aclose()

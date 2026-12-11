@@ -64,7 +64,17 @@ def evaluate_daily_completeness(
             status=ProbeStatus.OK,
         )
 
-    bars_by_date: dict[str, DailyBarRaw] = {bar.trade_date[:10]: bar for bar in bars}
+    bars_by_date: dict[str, DailyBarRaw] = {}
+    duplicate_dates: list[str] = []
+    future_dates: list[str] = []
+    for bar in bars:
+        td = bar.trade_date[:10]
+        if td > today_trade_date and td not in future_dates:
+            future_dates.append(td)
+        if td in bars_by_date and td not in duplicate_dates:
+            duplicate_dates.append(td)
+        bars_by_date[td] = bar
+
     pe_required = symbol_cfg.asset_class == AssetClass.EQUITY_PROFITABLE
 
     present_days = 0
@@ -72,6 +82,8 @@ def evaluate_daily_completeness(
     open_ok = 0
     close_ok = 0
     pe_ok = 0
+    frozen_streak = 0
+    max_frozen_streak = 0
 
     missing_dates: list[str] = []
     provisional_stale_dates: list[str] = []
@@ -83,6 +95,7 @@ def evaluate_daily_completeness(
     for trade_date in ordered_dates:
         bar = bars_by_date.get(trade_date)
         if bar is None:
+            frozen_streak = 0
             missing_dates.append(trade_date)
             days.append(
                 DailyDayCell(
@@ -96,6 +109,7 @@ def evaluate_daily_completeness(
 
         present_days += 1
         if bar.is_suspended is True:
+            frozen_streak = 0
             days.append(
                 DailyDayCell(
                     trade_date=trade_date,
@@ -133,15 +147,49 @@ def evaluate_daily_completeness(
             cell_missing.append("close")
 
         ohlc_incomplete = bool(cell_missing)
-        if has_high and has_low and bar.low is not None and bar.high is not None and bar.low > bar.high:
-            ohlc_incomplete = True
-            cell_issues.append("最低价高于最高价")
+        ohlc_invariant_bad = False
+        if has_high and has_low and bar.low is not None and bar.high is not None:
+            if bar.low > bar.high:
+                ohlc_invariant_bad = True
+                cell_issues.append("最低价高于最高价")
+            else:
+                if has_open and bar.open is not None and (
+                    bar.open > bar.high * 1.0001 or bar.open < bar.low * 0.9999
+                ):
+                    ohlc_invariant_bad = True
+                    cell_issues.append("开盘价超出 [low, high] 区间")
+                if has_close and bar.close is not None and (
+                    bar.close > bar.high * 1.0001 or bar.close < bar.low * 0.9999
+                ):
+                    ohlc_invariant_bad = True
+                    cell_issues.append("收盘价超出 [low, high] 区间")
 
-        if ohlc_incomplete:
+        if (bar.volume is not None and bar.volume < 0) or (
+            bar.amount is not None and bar.amount < 0
+        ):
+            ohlc_invariant_bad = True
+            cell_issues.append("成交量或成交额为负")
+
+        if ohlc_incomplete or ohlc_invariant_bad:
             ohlc_bad_dates.append(trade_date)
             cell_status = "failed"
             if cell_missing:
                 cell_issues.append(f"缺失字段：{', '.join(cell_missing)}")
+
+        is_frozen_day = bool(
+            has_open
+            and has_high
+            and has_low
+            and has_close
+            and bar.open == bar.high == bar.low == bar.close
+            and bar.volume == 0
+        )
+        if is_frozen_day:
+            frozen_streak += 1
+            if frozen_streak > max_frozen_streak:
+                max_frozen_streak = frozen_streak
+        else:
+            frozen_streak = 0
 
         if not pe_required:
             pe_ok += 1
@@ -256,6 +304,20 @@ def evaluate_daily_completeness(
             f"有 {len(quality_flagged_dates)} 个交易日存在质量标记异常：{', '.join(quality_flagged_dates[:5])}"
         )
 
+    if duplicate_dates:
+        status = escalate_status(status, ProbeStatus.DEGRADED)
+        issues.append(f"存在重复交易日记录：{', '.join(sorted(duplicate_dates)[:5])}")
+
+    if future_dates:
+        status = escalate_status(status, ProbeStatus.FAILED)
+        issues.append(f"存在未来交易日脏数据：{', '.join(sorted(future_dates)[:5])}")
+
+    if max_frozen_streak >= 3:
+        status = escalate_status(status, ProbeStatus.DEGRADED)
+        issues.append(
+            f"连续 {max_frozen_streak} 个交易日零成交且价格冻结（疑似停牌漏标或数据卡死）"
+        )
+
     return DailySymbolCompleteness(
         symbol=symbol_cfg.symbol,
         name=symbol_cfg.name,
@@ -314,7 +376,10 @@ def evaluate_daily_timeliness(
     ingested_iso = ingested_dt.isoformat() if ingested_dt is not None else None
 
     if t2_minutes is not None:
-        if t2_minutes <= sla:
+        if t2_minutes < 0:
+            status = ProbeStatus.DEGRADED
+            note = f"终版写入时间早于收盘时间（{t2_minutes:.1f} 分钟，疑似时区或提前标终版异常）"
+        elif t2_minutes <= sla:
             status = ProbeStatus.OK
             note = f"终版于收盘后 {t2_minutes:.1f} 分钟落地（SLA {sla} 分钟）"
         elif t2_minutes <= sla * 1.5:

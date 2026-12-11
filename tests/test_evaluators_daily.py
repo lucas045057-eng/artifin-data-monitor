@@ -190,3 +190,45 @@ def test_daily_timeliness_sla_evaluation() -> None:
         now_utc=datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc),
     )
     assert overdue_pt.status == ProbeStatus.FAILED
+
+
+def test_daily_completeness_invariants_duplicates_future_and_frozen_streak() -> None:
+    sym = SymbolConfig(symbol="600519.SH", name="贵州茅台", asset_class=AssetClass.EQUITY_PROFITABLE)
+    bars = [
+        DailyBarRaw(trade_date="2026-12-03", open=100.0, high=100.0, low=100.0, close=100.0, volume=0.0, pe=20.0, finality="final"),
+        DailyBarRaw(trade_date="2026-12-04", open=100.0, high=100.0, low=100.0, close=100.0, volume=0.0, pe=20.0, finality="final"),
+        DailyBarRaw(trade_date="2026-12-07", open=100.0, high=100.0, low=100.0, close=100.0, volume=0.0, pe=20.0, finality="final"),
+        DailyBarRaw(trade_date="2026-12-07", open=100.0, high=100.0, low=100.0, close=100.0, volume=0.0, pe=20.0, finality="final"),
+        DailyBarRaw(trade_date="2026-12-08", open=100.0, high=105.0, low=99.0, close=110.0, volume=-10.0, pe=20.0, finality="final"),
+        _bar("2026-12-09"),
+        _bar("2026-12-12"),  # future trade date vs today_trade_date=2026-12-10
+    ]
+    res = evaluate_daily_completeness(
+        sym,
+        Market.CN,
+        _DATES,
+        bars,
+        ThresholdConfig(),
+        today_trade_date="2026-12-10",
+    )
+    assert res.status == ProbeStatus.FAILED
+    assert any("重复交易日" in msg for msg in res.issues)
+    assert any("未来交易日" in msg for msg in res.issues)
+    assert any("零成交且价格冻结" in msg for msg in res.issues)
+    assert res.days[3].trade_date == "2026-12-08"
+    assert res.days[3].status == "failed"
+    assert res.days[3].issue_summary is not None and "超出 [low, high]" in res.days[3].issue_summary
+    assert "成交量或成交额为负" in res.days[3].issue_summary
+
+
+def test_daily_timeliness_flags_ingested_before_close() -> None:
+    cn_cfg = MarketConfig(name="A股", timezone="Asia/Shanghai", close_time="15:00", daily_sla_minutes=90)
+    early_pt = evaluate_daily_timeliness(
+        Market.CN,
+        "2026-12-09",
+        cn_cfg,
+        t2_final_at="2026-12-09T14:40:00+08:00",
+    )
+    assert early_pt.status == ProbeStatus.DEGRADED
+    assert early_pt.t2_final_minutes == -20.0
+    assert early_pt.note is not None and "早于收盘时间" in early_pt.note

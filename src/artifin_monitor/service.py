@@ -204,7 +204,14 @@ class MonitorService:
                 all_runs.extend(run_records)
 
             self.store.save_probe_runs(all_runs)
+            global_outage = any(
+                run.probe_type == ProbeType.PLATFORM_STATUS
+                and not bool(run.payload.get("healthz", {}).get("ok", True))
+                for run in all_runs
+            )
             for run in all_runs:
+                if global_outage and run.probe_type != ProbeType.PLATFORM_STATUS:
+                    continue
                 await self._evaluate_and_dispatch_alert(run, utc_now)
             return all_runs
 

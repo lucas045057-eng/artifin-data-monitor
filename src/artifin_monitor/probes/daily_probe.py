@@ -51,19 +51,20 @@ async def _resolve_expected_dates(
     count: int,
     *,
     include_today_if_open: bool = False,
-) -> tuple[list[str], str]:
+) -> tuple[list[str], str, bool]:
     tz = ZoneInfo(market_cfg.timezone)
     local_today = ctx.now_utc.astimezone(tz).date()
     today_str = local_today.strftime("%Y-%m-%d")
 
     start_str = (local_today - timedelta(days=max(count * 2 + 10, 45))).strftime("%Y-%m-%d")
     cal_res = await ctx.artifin_client.get_trade_calendar(market.value, start_str, today_str)
-    open_dates = cal_res.data if (cal_res.ok and cal_res.data) else _fallback_weekdays(local_today, count + 2)
+    used_fallback_calendar = not (cal_res.ok and cal_res.data)
+    open_dates = cal_res.data if not used_fallback_calendar else _fallback_weekdays(local_today, count + 2)
 
     if not include_today_if_open and not _is_past_close_plus_sla(market_cfg, ctx.now_utc):
         open_dates = [d for d in open_dates if d < today_str]
 
-    return open_dates[-count:], today_str
+    return (open_dates or [])[-count:], today_str, used_fallback_calendar
 
 
 async def _fetch_bars_with_fallback(
@@ -111,7 +112,7 @@ class DailyCompletenessProbe:
             if market_cfg is None:
                 continue
             start = time.perf_counter()
-            expected_dates, today_str = await _resolve_expected_dates(
+            expected_dates, today_str, used_fallback_calendar = await _resolve_expected_dates(
                 ctx,
                 mkt,
                 market_cfg,
@@ -158,6 +159,7 @@ class DailyCompletenessProbe:
 
             avg_close = round(sum(i.close_complete_pct for i in items) / len(items), 1) if items else 100.0
             avg_pe = round(sum(i.pe_complete_pct for i in items) / len(items), 1) if items else 100.0
+            cal_suffix = "（交易日历接口异常，已降级按工作日推算）" if used_fallback_calendar else ""
             records.append(
                 ProbeRunRecord(
                     run_id=uuid.uuid4().hex[:12],
@@ -167,7 +169,7 @@ class DailyCompletenessProbe:
                     latency_ms=elapsed_ms,
                     summary=(
                         f"{market_cfg.name or mkt.value}日线完整性（近 {len(expected_dates)} 个交易日）："
-                        f"OHLC {avg_close:.1f}%，PE {avg_pe:.1f}%"
+                        f"OHLC {avg_close:.1f}%，PE {avg_pe:.1f}%{cal_suffix}"
                     ),
                     issues=issues,
                     is_demo=False,
@@ -196,7 +198,7 @@ class DailyTimelinessProbe:
             if market_cfg is None or not market_cfg.symbols:
                 continue
             start = time.perf_counter()
-            expected_dates, today_str = await _resolve_expected_dates(
+            expected_dates, today_str, used_fallback_calendar = await _resolve_expected_dates(
                 ctx,
                 mkt,
                 market_cfg,
@@ -303,6 +305,7 @@ class DailyTimelinessProbe:
                 None,
             )
             t2_label = f"{latest_t2:.1f} 分钟" if latest_t2 is not None else "待落地"
+            cal_suffix = "（交易日历接口异常，已降级按工作日推算）" if used_fallback_calendar else ""
             records.append(
                 ProbeRunRecord(
                     run_id=uuid.uuid4().hex[:12],
@@ -310,7 +313,7 @@ class DailyTimelinessProbe:
                     market=mkt,
                     status=overall,
                     latency_ms=elapsed_ms,
-                    summary=f"{market_cfg.name or mkt.value}日线时效（SLA {market_cfg.daily_sla_minutes} 分钟）：最新 T2 {t2_label}",
+                    summary=f"{market_cfg.name or mkt.value}日线时效（SLA {market_cfg.daily_sla_minutes} 分钟）：最新 T2 {t2_label}{cal_suffix}",
                     issues=issues,
                     is_demo=False,
                     checked_at=checked_at,

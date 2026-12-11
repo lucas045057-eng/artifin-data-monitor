@@ -396,3 +396,218 @@ def test_evaluate_call_auction_rules() -> None:
     )
     fail_res = evaluate_call_auction(sym, "2026-12-10", failed_row, 1500.0, 1500.0, thresholds)
     assert fail_res.status == ProbeStatus.FAILED
+
+
+def test_quote_benchmark_stale_skew_skips_false_price_alarm() -> None:
+    now = datetime(2026, 12, 11, 3, 0, 25, tzinfo=timezone.utc)
+    hk_sym = SymbolConfig(symbol="09988.HK", name="阿里巴巴-W", asset_class=AssetClass.EQUITY_PROFITABLE)
+    fetch = FetchResult[QuoteSnapshotRaw](
+        ok=True,
+        status_code=200,
+        latency_ms=190.0,
+        data=QuoteSnapshotRaw(
+            symbol="09988.HK",
+            price=82.60,
+            open=83.05,
+            high=83.50,
+            low=82.30,
+            prev_close=83.00,
+            quote_type="realtime",
+            as_of="2026-12-11T03:00:23+00:00",
+        ),
+    )
+    ref = ReferenceQuote(
+        source="tencent",
+        symbol="09988.HK",
+        market=Market.HK,
+        price=82.95,  # -0.422% away, but Tencent snapshot is 15 minutes behind Artifin
+        open=83.05,
+        as_of="2026-12-11T10:45:38+08:00",
+        fetched_at=now.isoformat(),
+    )
+    item = evaluate_quote_sample(
+        hk_sym,
+        Market.HK,
+        fetch,
+        ref,
+        ThresholdConfig(),
+        time_slot="hk_intraday_am",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert item.status == ProbeStatus.OK
+    assert item.issues == []
+
+
+def test_quote_verified_current_delayed_snapshot_and_upstream_stale_freshness() -> None:
+    now = datetime(2026, 12, 11, 3, 1, 40, tzinfo=timezone.utc)
+    ok_item = evaluate_quote_sample(
+        _symbol(),
+        Market.CN,
+        FetchResult[QuoteSnapshotRaw](
+            ok=True,
+            status_code=200,
+            latency_ms=180.0,
+            data=QuoteSnapshotRaw(
+                symbol="600519.SH",
+                price=1524.88,
+                open=1538.68,
+                high=1538.68,
+                low=1510.60,
+                quote_type="delayed",
+                freshness_status="current",
+                delay_minutes=0.0,
+                as_of="2026-12-11T11:01:37+08:00",
+            ),
+        ),
+        None,
+        ThresholdConfig(),
+        time_slot="cn_intraday_am",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert ok_item.status == ProbeStatus.OK
+    assert ok_item.issues == []
+
+    stale_item = evaluate_quote_sample(
+        _symbol(),
+        Market.CN,
+        FetchResult[QuoteSnapshotRaw](
+            ok=True,
+            status_code=200,
+            latency_ms=180.0,
+            data=QuoteSnapshotRaw(
+                symbol="600519.SH",
+                price=1524.88,
+                open=1538.68,
+                quote_type="delayed",
+                freshness_status="stale",
+                delay_minutes=0.0,
+                as_of="2026-12-11T11:01:37+08:00",
+            ),
+        ),
+        None,
+        ThresholdConfig(),
+        time_slot="cn_intraday_am",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert stale_item.status == ProbeStatus.DEGRADED
+    assert any("freshness_status=stale" in msg for msg in stale_item.issues)
+
+
+def test_quote_pre_open_no_trade_yet_and_suspended_stock_no_false_alarm() -> None:
+    now = datetime(2026, 12, 11, 1, 20, 0, tzinfo=timezone.utc)  # 09:20 CST
+    pre_open_item = evaluate_quote_sample(
+        _symbol(),
+        Market.CN,
+        FetchResult[QuoteSnapshotRaw](
+            ok=True,
+            status_code=200,
+            latency_ms=140.0,
+            data=QuoteSnapshotRaw(
+                symbol="600519.SH",
+                price=1520.0,
+                open=1518.0,
+                quote_type="eod",
+                fallback_reason="CN live quote unavailable: NO_TRADE_YET",
+                as_of="2026-12-10T15:00:00+08:00",
+            ),
+        ),
+        ReferenceQuote(
+            source="tencent",
+            symbol="600519.SH",
+            market=Market.CN,
+            price=1528.0,
+            open=1526.0,
+            fetched_at=now.isoformat(),
+        ),
+        ThresholdConfig(),
+        time_slot="cn_call_auction",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert pre_open_item.status == ProbeStatus.OK
+    assert pre_open_item.issues == []
+
+    suspended_item = evaluate_quote_sample(
+        _symbol(),
+        Market.CN,
+        FetchResult[QuoteSnapshotRaw](
+            ok=True,
+            status_code=200,
+            latency_ms=140.0,
+            data=QuoteSnapshotRaw(
+                symbol="600519.SH",
+                price=1520.0,
+                open=None,
+                prev_close=1520.0,
+                quote_type="eod",
+                security_status="suspended",
+                as_of="2026-12-10T15:00:00+08:00",
+            ),
+        ),
+        None,
+        ThresholdConfig(),
+        time_slot="cn_intraday_am",
+        is_active_session=True,
+        now_utc=datetime(2026, 12, 11, 2, 30, 0, tzinfo=timezone.utc),
+    )
+    assert suspended_item.status == ProbeStatus.OK
+
+
+def test_quote_physical_ohlc_invariants_and_extreme_jump() -> None:
+    now = datetime(2026, 12, 11, 2, 30, 0, tzinfo=timezone.utc)
+    bad_bounds = evaluate_quote_sample(
+        _symbol(),
+        Market.CN,
+        FetchResult[QuoteSnapshotRaw](
+            ok=True,
+            status_code=200,
+            latency_ms=120.0,
+            data=QuoteSnapshotRaw(
+                symbol="600519.SH",
+                price=1600.0,  # outside [1510, 1530]
+                open=1520.0,
+                high=1530.0,
+                low=1510.0,
+                prev_close=1520.0,
+                quote_type="realtime",
+                as_of="2026-12-11T10:29:55+08:00",
+            ),
+        ),
+        None,
+        ThresholdConfig(),
+        time_slot="cn_intraday_am",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert bad_bounds.status == ProbeStatus.FAILED
+    assert any("最新价越界" in msg for msg in bad_bounds.issues)
+
+    extreme_jump = evaluate_quote_sample(
+        _symbol(),
+        Market.CN,
+        FetchResult[QuoteSnapshotRaw](
+            ok=True,
+            status_code=200,
+            latency_ms=120.0,
+            data=QuoteSnapshotRaw(
+                symbol="600519.SH",
+                price=2736.0,  # +80% unconfirmed jump vs prev_close 1520
+                open=2736.0,
+                high=2740.0,
+                low=2700.0,
+                prev_close=1520.0,
+                quote_type="realtime",
+                as_of="2026-12-11T10:29:55+08:00",
+            ),
+        ),
+        None,
+        ThresholdConfig(),
+        time_slot="cn_intraday_am",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert extreme_jump.status == ProbeStatus.FAILED
+    assert any("单日涨跌极端跳变" in msg for msg in extreme_jump.issues)

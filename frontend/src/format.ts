@@ -331,6 +331,54 @@ export function summarizeIssues(issues: string[]): {
       pushTag(`陈旧 ${formatDurationHours(hrs)}`, "degraded");
       continue;
     }
+    if (msg.includes("高低价倒挂")) {
+      pushTag("高低价倒挂", "failed");
+      continue;
+    }
+    if (msg.includes("最新价越界")) {
+      pushTag("最新价越界", "failed");
+      continue;
+    }
+    if (msg.includes("开盘价越界")) {
+      pushTag("开盘价越界", "failed");
+      continue;
+    }
+    const jumpMatch = /单日涨跌极端跳变\s*([\d.]+%)/.exec(msg);
+    if (jumpMatch) {
+      pushTag(`极端跳变 ${jumpMatch[1]}`, "failed");
+      continue;
+    }
+    if (msg.includes("上游标记数据陈旧")) {
+      pushTag("上游标记陈旧", "degraded");
+      continue;
+    }
+    const lagRefMatch = /相对外部基准滞后\s*(\d+)\s*秒/.exec(msg);
+    if (lagRefMatch) {
+      const sec = Number.parseInt(lagRefMatch[1] ?? "0", 10);
+      pushTag(`较基准滞后 ${formatStaleDurationFromSeconds(sec)}`, "degraded");
+      continue;
+    }
+    if (msg.startsWith("存在重复交易日记录")) {
+      pushTag("重复交易日", "degraded");
+      continue;
+    }
+    if (msg.startsWith("存在未来交易日脏数据")) {
+      pushTag("未来交易日", "failed");
+      continue;
+    }
+    const frozenMatch = /连续\s*(\d+)\s*个交易日零成交且价格冻结/.exec(msg);
+    if (frozenMatch) {
+      pushTag(`连续${frozenMatch[1]}天价格冻结`, "degraded");
+      continue;
+    }
+    if (msg.includes("终版写入时间早于收盘时间")) {
+      pushTag("写入早于收盘", "degraded");
+      continue;
+    }
+    if (msg.includes("成交量或成交额为负")) {
+      pushTag("负成交量/额", "failed");
+      continue;
+    }
 
     const fallback = msg.length > 24 ? `${msg.slice(0, 23)}…` : msg;
     const looksSevere =

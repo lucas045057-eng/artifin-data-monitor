@@ -20,6 +20,24 @@
 - 平台状态聚合（`/healthz` 公开存活探针，配置 Key 后同步拉取 `/data-status` 与 `/internal/market/data-quality`）。
 - 飞书机器人告警（状态机去重、冷却防刷屏、P1/P2 分级与恢复通知、全中文告警卡片与北京时间 `UTC+8` 标注、可选 HMAC-SHA256 签名，并在 H5 页面支持交互式卡片可视化预览与测试发送）。
 
+## 边界问题与稳定性防护矩阵
+
+针对三地市场实时行情、盘前竞价、日线归档及无人值守告警的边界情况，系统内置以下防护规则，兼顾 **“零漏报真实异常”** 与 **“零误报/零告警风暴”**：
+
+| 维度 | 处理的边界场景 | 策略与结果 |
+| :--- | :--- | :--- |
+| 跨源时间戳对齐 | 港股外部基准（腾讯免费源）常固定滞后 15 分钟，而 Artifin 返回真实时价 | 基准比 Artifin 落后超 120s 时自动跳过现价交叉比价（仍核对当日不变的 `open` 开盘价），消除跨源时差误报；反之 Artifin 比基准落后超 180s 时判 `DEGRADED` |
+| 静默降级精准识别 | `data.artifin.ai` 盘中 `quote_type=delayed` 但同时标注 `freshness_status=current` 且 `delay_minutes=0`、`as_of` 秒级新鲜 | 区分“已核验的实时快照”与“真滞后/无回执降级”；若上游声明 `freshness_status=stale/expired` 或无 `current` 且回退 `eod`，立刻判 `DEGRADED` |
+| 盘前未成交与休市 | `09:15-09:25` 等盘前窗口返回 `fallback_reason=NO_TRADE_YET`，或午休/节假日非开市 | 盘前 `NO_TRADE_YET` 不误报现价/延迟异常，集合竞价独立走 09:20 后竞价准确率核对；动态读取 `/internal/market/trade-calendar` 过滤节假日 |
+| 个股停牌隔离 | 标的处于 `suspended/halted` 状态或两源均无开盘价且 `price == prev_close` | 日线完整率豁免停牌日不计入缺失分子，盘中行情豁免缺开盘价与 `as_of` 停滞误报 |
+| 资产类别估值边界 | ETF、指数、亏损/微利股（如 `03690.HK`、`TSLA`）无正值 PE | 仅对 `equity_profitable` 强校验正数 `pe/pe_ttm`，对 `etf`/`index`/`equity_loss_possible` 仅强校验 OHLC |
+| 物理不变量与除权跳变 | `NaN/Inf`、`low > high`、现价/开盘价越界 `[low, high]`、负成交量、单日 `>50%` 未经基准确认的极端跳变 | 物理不变量违背及单边极端跳变直接标 `FAILED`；拦截单位错乱或未复权脏数据 |
+| 日线脏数据与冻结 | 同日重复行、未来交易日脏行、连续 `>=3` 天零成交价格冻结（疑似停牌漏标或数据卡死） | 自动识别重复行/冻结段（`DEGRADED`）与未来交易日（`FAILED`），防止整月统计被静默污染 |
+| 收盘写库时钟异常 | 终态日线 `ingested_at` 早于市场收盘时间（`T2 < 0`） | 标 `DEGRADED` 并提示疑似时区错乱或盘中提前标记终版 |
+| 告警风暴熔断与重试 | 平台 `/healthz` 全局宕机引发 A/HK/US 子探针连环报错 | 触发单轮巡检熔断：仅发 1 条根因 `platform_status` P1 告警卡，抑制下级十余张连环卡；若飞书发送失败则保留旧状态并在下次立即重试 |
+| 外部依赖降级可用 | 腾讯财经或交易日历接口偶发不可达 | 行情自动退回单源合法性/时间戳校验，日线按工作日回退推算并在摘要显式标注降级原因 |
+| 跨时区与无服务器安全 | 美股 EST/EDT 自动切换；Vercel `/tmp` 懒初始化与状态隔离 | 全程使用 `zoneinfo` 转换本地交易时间；Live 与 Demo 数据在 SQLite 严格隔离，开启 API Key 自动清空演示状态防止虚假恢复卡片 |
+
 ## 快速启动
 
 ### 1. 本地运行（后端 + H5 看板）
@@ -74,7 +92,18 @@ docker compose up -d --build
 - `vercel.json` 自动构建 `frontend/` Vite H5 前端，并将 `/api/*` 与 `/healthz` 重写到 `api/index.py`（SQLite 状态落盘在容器可写目录 `/tmp`）。
 - 在 Vercel Project **Settings -> Environment Variables** 中注入 `ARTI_DATA_API_KEY`、`FEISHU_WEBHOOK_URL`、`DASHBOARD_PUBLIC_URL` 即可启用完整 Live + 飞书告警模式（`ENABLE_SCHEDULER=false`）。
 
-### 5. Render 云端 H5 部署
+### 5. 云端 24 小时无人值守巡检（GitHub Actions）
+
+[`.github/workflows/monitor.yml`](.github/workflows/monitor.yml) 已配置工作日分时段自动巡检：
+
+- `09:26 CST`：A 股集合竞价开盘核对
+- `09:00–15:30 CST`（每 30 分钟）：A 股 / 港股实时行情与平台状态
+- `16:35 CST`：A 股 / 港股收盘后日线 30 天完整性与 T1/T2 实时性审计
+- 美股盘中（每 30 分钟）与美股收盘后日线审计
+
+调度任务直接调用已部署的公网 `/api/probes/run` 接口，即使浏览器与个人电脑均处于关闭状态，异常仍会自动推送至飞书群。
+
+### 6. Render 云端 H5 部署
 
 仓库根目录已提供 [`render.yaml`](render.yaml) Blueprint，也可通过 Render Docker Web Service 部署：
 

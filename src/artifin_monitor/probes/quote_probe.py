@@ -30,22 +30,32 @@ from artifin_monitor.models import (
 from artifin_monitor.probes.base import ProbeContext, register_probe
 
 
-async def _ensure_ref_quotes(ctx: ProbeContext, markets: list[Market]) -> None:
+async def _ensure_ref_quotes(ctx: ProbeContext, markets: list[Market]) -> bool:
     missing_code_map: dict[str, tuple[str, Market]] = {}
+    expected_ref = False
     for market in markets:
         market_cfg = ctx.config.markets.get(market)
         if market_cfg is None:
             continue
         for sym in market_cfg.symbols:
-            if sym.tencent_code and sym.symbol not in ctx.ref_quotes_cache:
-                missing_code_map[sym.tencent_code] = (sym.symbol, market)
+            if sym.tencent_code:
+                expected_ref = True
+                if sym.symbol not in ctx.ref_quotes_cache:
+                    missing_code_map[sym.tencent_code] = (sym.symbol, market)
     if not missing_code_map:
-        return
+        return not expected_ref or any(
+            sym.symbol in ctx.ref_quotes_cache
+            for m in markets
+            if (cfg := ctx.config.markets.get(m)) is not None
+            for sym in cfg.symbols
+            if sym.tencent_code
+        )
     try:
         fetched = await ctx.ref_client.fetch_quotes(missing_code_map)
         ctx.ref_quotes_cache.update(fetched)
+        return bool(ctx.ref_quotes_cache)
     except httpx.HTTPError:
-        return
+        return False
 
 
 async def _get_open_dates_for_today(
@@ -82,7 +92,7 @@ class QuoteProbe:
         market: Market | None = None,
     ) -> list[ProbeRunRecord]:
         selected = [market] if market else list(ctx.config.markets.keys())
-        await _ensure_ref_quotes(ctx, selected)
+        ref_ok = await _ensure_ref_quotes(ctx, selected)
         records: list[ProbeRunRecord] = []
         checked_at = ctx.now_utc.astimezone(timezone.utc).isoformat()
 
@@ -137,9 +147,16 @@ class QuoteProbe:
                 "非交易时段" if slot_id == "off_hours" else slot_id,
             )
             market_name = market_cfg.name or mkt.value
+            ref_suffix = (
+                "（外部基准源暂不可达，已降级单源基础校验）"
+                if any(s.tencent_code for s in market_cfg.symbols)
+                and not ref_ok
+                and not any(s.symbol in ctx.ref_quotes_cache for s in market_cfg.symbols)
+                else ""
+            )
             summary = (
                 f"{market_name}实时行情探测（{slot_label}）：{ok_count}/{len(items)} 正常，"
-                f"P95 延迟 {_p95(latencies):.0f}ms"
+                f"P95 延迟 {_p95(latencies):.0f}ms{ref_suffix}"
             )
             records.append(
                 ProbeRunRecord(
@@ -200,6 +217,23 @@ class CallAuctionProbe:
                         status=ProbeStatus.OK,
                         latency_ms=0.0,
                         summary=f"{market_cfg.name or mkt.value}集合竞价（{local_today}）：休市未开盘",
+                        issues=[],
+                        is_demo=False,
+                        checked_at=checked_at,
+                        payload={"trade_date": local_today, "items": []},
+                    )
+                )
+                continue
+
+            if (local_now.hour * 60 + local_now.minute) < (9 * 60 + 20):
+                records.append(
+                    ProbeRunRecord(
+                        run_id=uuid.uuid4().hex[:12],
+                        probe_type=self.probe_type,
+                        market=mkt,
+                        status=ProbeStatus.OK,
+                        latency_ms=0.0,
+                        summary=f"{market_cfg.name or mkt.value}集合竞价（{local_today}）：尚未进入 09:20 集合竞价校验窗口",
                         issues=[],
                         is_demo=False,
                         checked_at=checked_at,
