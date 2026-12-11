@@ -18,7 +18,7 @@ from artifin_monitor.alerts.feishu import (
 )
 from artifin_monitor.alerts.state_machine import AlertState, AlertStateMachine
 from artifin_monitor.clients.artifin import ArtifinClient
-from artifin_monitor.clients.reference import TencentRefClient
+from artifin_monitor.clients.reference import CompositeRefClient, ReferenceQuoteClient
 from artifin_monitor.config import AppSettings, load_monitor_config
 from artifin_monitor.demo_data import build_demo_hybrid_bundle
 from artifin_monitor.evaluators.quote import escalate_status
@@ -69,7 +69,7 @@ class MonitorService:
         config: MonitorConfig | None = None,
         store: MonitorStore | None = None,
         artifin_client: ArtifinClient | None = None,
-        ref_client: TencentRefClient | None = None,
+        ref_client: ReferenceQuoteClient | None = None,
         notifier: FeishuNotifier | None = None,
     ) -> None:
         self.settings = settings
@@ -86,8 +86,8 @@ class MonitorService:
         )
 
         self._owns_ref = ref_client is None
-        self.ref_client = ref_client or TencentRefClient(
-            timeout=self.config.thresholds.quote_timeout_seconds,
+        self.ref_client: ReferenceQuoteClient = ref_client or CompositeRefClient(
+            timeout=min(self.config.thresholds.quote_timeout_seconds, 6.0),
         )
 
         self.notifier = notifier or FeishuNotifier(
@@ -461,7 +461,16 @@ class MonitorService:
         for mkt in selected_markets:
             mkt_pts = [p for p in daily_timeliness if p.market == mkt]
             if mkt_pts:
-                latest_timeliness_per_market.append(mkt_pts[-1])
+                actionable = [
+                    p
+                    for p in mkt_pts
+                    if not (
+                        p.t2_final_minutes is None
+                        and p.status == ProbeStatus.OK
+                        and "尚未收盘" in (p.note or "")
+                    )
+                ]
+                latest_timeliness_per_market.append(actionable[-1] if actionable else mkt_pts[-1])
 
         statuses_for_counts: list[ProbeStatus] = (
             [q.status for q in quote_checks]
@@ -511,10 +520,10 @@ class MonitorService:
         any_demo = any(r.is_demo for r in latest.values()) if latest else not self.settings.has_api_key
         mode: Literal["live", "demo"] = "live" if self.settings.has_api_key else "demo"
         mode_reason = (
-            "Live mode: ARTI_DATA_API_KEY configured; probing data.artifin.ai and Tencent benchmark."
+            "Live mode: ARTI_DATA_API_KEY configured; probing data.artifin.ai and Tencent + Eastmoney dual benchmark."
             if mode == "live"
             else (
-                "Demo+Live hybrid: ARTI_DATA_API_KEY not set; live /healthz and Tencent benchmark anchor simulated probes."
+                "Demo+Live hybrid: ARTI_DATA_API_KEY not set; live /healthz and Tencent + Eastmoney benchmark anchor simulated probes."
                 if any_demo
                 else "Demo mode active."
             )

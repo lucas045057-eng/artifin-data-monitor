@@ -8,7 +8,7 @@ import httpx
 
 from artifin_monitor.alerts.feishu import build_feishu_card
 from artifin_monitor.clients.artifin import ArtifinClient
-from artifin_monitor.clients.reference import TencentRefClient
+from artifin_monitor.clients.reference import ReferenceQuoteClient
 from artifin_monitor.evaluators.daily import (
     evaluate_daily_completeness,
     evaluate_daily_timeliness,
@@ -77,7 +77,7 @@ async def build_demo_hybrid_bundle(
     *,
     config: MonitorConfig,
     artifin_client: ArtifinClient,
-    ref_client: TencentRefClient,
+    ref_client: ReferenceQuoteClient,
     dashboard_url: str,
     now_utc: datetime,
     selected_markets: list[Market] | None = None,

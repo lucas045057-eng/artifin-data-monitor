@@ -16,6 +16,7 @@ from artifin_monitor.models import (
     ProbeStatus,
     QuoteSnapshotRaw,
     ReferenceQuote,
+    ReferenceQuotePeer,
     SymbolConfig,
     ThresholdConfig,
     TimeSlotConfig,
@@ -611,3 +612,176 @@ def test_quote_physical_ohlc_invariants_and_extreme_jump() -> None:
     )
     assert extreme_jump.status == ProbeStatus.FAILED
     assert any("单日涨跌极端跳变" in msg for msg in extreme_jump.issues)
+
+
+def test_quote_dual_source_consensus_suppresses_single_outlier_and_confirms_real_diff() -> None:
+    now = datetime(2026, 12, 11, 3, 22, 20, tzinfo=timezone.utc)
+    cn_fetch = FetchResult[QuoteSnapshotRaw](
+        ok=True,
+        status_code=200,
+        latency_ms=150.0,
+        data=QuoteSnapshotRaw(
+            symbol="600519.SH",
+            price=1530.50,
+            open=1538.68,
+            high=1538.68,
+            low=1510.60,
+            prev_close=1525.52,
+            quote_type="delayed",
+            freshness_status="current",
+            delay_minutes=0.0,
+            as_of="2026-12-11T11:22:18+08:00",
+        ),
+    )
+
+    # 1. Single external outlier (Tencent off by +0.8%, Eastmoney matches within 0.01%) -> 2-of-3 OK!
+    outlier_suppressed_ref = ReferenceQuote(
+        source="tencent+eastmoney",
+        symbol="600519.SH",
+        market=Market.CN,
+        price=1542.80,
+        open=1538.68,
+        as_of="2026-12-11T11:22:16+08:00",
+        fetched_at=now.isoformat(),
+        peers=[
+            ReferenceQuotePeer(
+                source="tencent",
+                price=1542.80,
+                open=1538.68,
+                as_of="2026-12-11T11:22:15+08:00",
+            ),
+            ReferenceQuotePeer(
+                source="eastmoney",
+                price=1530.47,
+                open=1538.68,
+                as_of="2026-12-11T11:22:16+08:00",
+            ),
+        ],
+    )
+    ok_res = evaluate_quote_sample(
+        _symbol(),
+        Market.CN,
+        cn_fetch,
+        outlier_suppressed_ref,
+        ThresholdConfig(),
+        time_slot="cn_intraday_am",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert ok_res.status == ProbeStatus.OK
+    assert ok_res.issues == []
+    assert ok_res.ref_price == 1530.47
+
+    # 2. Both Tencent & Eastmoney disagree beyond 0.30% -> confirmed dual-source FAILED!
+    both_disagree_ref = ReferenceQuote(
+        source="tencent+eastmoney",
+        symbol="600519.SH",
+        market=Market.CN,
+        price=1540.00,
+        open=1538.68,
+        as_of="2026-12-11T11:22:16+08:00",
+        fetched_at=now.isoformat(),
+        peers=[
+            ReferenceQuotePeer(
+                source="tencent",
+                price=1540.00,
+                open=1538.68,
+                as_of="2026-12-11T11:22:15+08:00",
+            ),
+            ReferenceQuotePeer(
+                source="eastmoney",
+                price=1539.50,
+                open=1538.68,
+                as_of="2026-12-11T11:22:16+08:00",
+            ),
+        ],
+    )
+    fail_res = evaluate_quote_sample(
+        _symbol(),
+        Market.CN,
+        cn_fetch,
+        both_disagree_ref,
+        ThresholdConfig(),
+        time_slot="cn_intraday_am",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert fail_res.status == ProbeStatus.FAILED
+    assert any("双源基准" in msg for msg in fail_res.issues)
+
+    # 3. HK with timely Eastmoney (+0.40% diff) and stale 15m Tencent -> real-time HK check triggers FAILED!
+    hk_sym = SymbolConfig(symbol="00700.HK", name="腾讯控股", asset_class=AssetClass.EQUITY_PROFITABLE)
+    hk_fetch = FetchResult[QuoteSnapshotRaw](
+        ok=True,
+        status_code=200,
+        latency_ms=160.0,
+        data=QuoteSnapshotRaw(
+            symbol="00700.HK",
+            price=343.57,  # +0.40% higher than timely Eastmoney 342.20
+            open=345.80,
+            high=346.60,
+            low=339.20,
+            prev_close=349.40,
+            quote_type="realtime",
+            as_of="2026-12-11T11:22:18+08:00",
+        ),
+    )
+    hk_ref = ReferenceQuote(
+        source="eastmoney",
+        symbol="00700.HK",
+        market=Market.HK,
+        price=342.20,
+        open=345.80,
+        as_of="2026-12-11T11:22:16+08:00",
+        fetched_at=now.isoformat(),
+        peers=[
+            ReferenceQuotePeer(
+                source="eastmoney",
+                price=342.20,
+                open=345.80,
+                as_of="2026-12-11T11:22:16+08:00",
+            ),
+            ReferenceQuotePeer(
+                source="tencent",
+                price=343.50,  # would accidentally match, but Tencent is 15m stale!
+                open=345.80,
+                as_of="2026-12-11T11:07:10+08:00",
+            ),
+        ],
+    )
+    hk_res = evaluate_quote_sample(
+        hk_sym,
+        Market.HK,
+        hk_fetch,
+        hk_ref,
+        ThresholdConfig(),
+        time_slot="hk_intraday_am",
+        is_active_session=True,
+        now_utc=now,
+    )
+    assert hk_res.status == ProbeStatus.FAILED
+    assert hk_res.ref_price == 342.20
+    assert any("eastmoney" in msg for msg in hk_res.issues)
+
+
+def test_call_auction_early_cutoff_annotation() -> None:
+    sym = SymbolConfig(symbol="000001.SZ", name="平安银行", asset_class=AssetClass.EQUITY_PROFITABLE)
+    row = CallAuctionRowRaw(
+        trade_date="2026-12-11",
+        symbol="000001.SZ",
+        auction_session="opening",
+        indicative_price=12.06,
+        matched_volume=681600.0,
+        source_event_time="2026-12-11T01:24:57Z",  # 09:24:57 CST
+        observed_at="2026-12-11T01:25:01.160341Z",
+    )
+    res = evaluate_call_auction(
+        sym,
+        "2026-12-11",
+        row,
+        official_open=12.10,
+        ref_open=12.10,
+        thresholds=ThresholdConfig(call_auction_diff_pct_limit=0.10),
+    )
+    assert res.status == ProbeStatus.FAILED
+    assert any("早于 09:25:00 撮合定格" in msg for msg in res.issues)

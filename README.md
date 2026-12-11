@@ -4,7 +4,7 @@
 
 ## 在线演示（H5）
 
-- **公网 H5 看板**：[https://artifin-data-monitor.vercel.app](https://artifin-data-monitor.vercel.app)（Vercel 全栈部署，接入实时 `data.artifin.ai` 接口、腾讯财经基准比对与飞书中文卡片告警）
+- **公网 H5 看板**：[https://artifin-data-monitor.vercel.app](https://artifin-data-monitor.vercel.app)（Vercel 全栈部署，接入实时 `data.artifin.ai` 接口、**腾讯财经 + 东方财富双源共识基准比对**与飞书中文卡片告警）
 - **健康检查接口**：[https://artifin-data-monitor.vercel.app/healthz](https://artifin-data-monitor.vercel.app/healthz)
 
 ## 监控能力
@@ -12,7 +12,7 @@
 - 行情接口监控（`GET /internal/market/quote/{symbol}`、`/internal/market/realtime/cn/quote/{symbol}`、`/v1/datasets/cn_stock_call_auction/rows`）。
   - 稳定性与可用率统计（HTTP 状态码、P95 延迟、`CURRENT_PRICE_UNAVAILABLE` 错误检测）。
   - 防静默降级检测（交易时段回退到 `quote_type=delayed` 或 `eod`、非空 `fallback_reason` 或时间戳 `as_of` 停滞时标记降级）。
-  - 盘前集合竞价与开盘价准确性校验（核对 `cn_stock_call_auction.indicative_price`、正式 `open` 价与外部公开行情基准源腾讯财经 `qt.gtimg.cn` 的相对偏差）。
+  - 盘前集合竞价与开盘价准确性校验（按标的逐个精准检索 `cn_stock_call_auction`，核对 `indicative_price`、正式 `open` 价与外部双基准源——腾讯财经 `qt.gtimg.cn` + 东方财富 `push2.eastmoney.com` 的相对偏差，并检测 `source_event_time` 是否在 `09:25:00` 前提前截断）。
   - 多时间点分窗巡检（覆盖 A 股集合竞价、开盘定格、盘中连续、收盘核对，以及港股与美股盘前盘中盘后时段）。
 - 日线行情监控（`GET /internal/market/daily-bars/{symbol}`、`/v1/{cn|hk|us}/stock/{symbol}/daily`、`/internal/market/trade-calendar`）。
   - 近一个月交易日完整性审计（动态拉取官方交易日历，核对缺失交易日、`open` / `close` / `pe` / `pe_ttm` 完整率，区分停牌股与亏损股/ETF/指数的合理边界，并检查历史日期是否卡在 `finality=provisional`）。
@@ -26,16 +26,18 @@
 
 | 维度 | 处理的边界场景 | 策略与结果 |
 | :--- | :--- | :--- |
-| 跨源时间戳对齐 | 港股外部基准（腾讯免费源）常固定滞后 15 分钟，而 Artifin 返回真实时价 | 基准比 Artifin 落后超 120s 时自动跳过现价交叉比价（仍核对当日不变的 `open` 开盘价），消除跨源时差误报；反之 Artifin 比基准落后超 180s 时判 `DEGRADED` |
+| 双源共识与故障转移 | 腾讯财经或东方财富任一外部行情源抖动、单源错价、或港股腾讯免费源固定滞后 15 分钟 | `CompositeRefClient` 并发拉取双源，单源异常秒级无感切换；基于 `as_of` 自动优选最新源（港股自动采用东财实时价），且 2-of-3 共识机制抑制单基准异常误报 |
+| 跨源时间戳对齐 | 港股备选源固定滞后 15 分钟、美股跨日盘外价格、或 Artifin 自身行情滞后 | 某外部源比 Artifin 落后超 120s 时自动跳过该源现价交叉比价（仍核对当日不变的 `open` 开盘价）；仅当全部定时基准源都领先超 180s 时判 `DEGRADED` |
+| 集合竞价全量核对 | 无筛选批量查询 `limit=1000` 遗漏 `600519.SH`/`300750.SZ`；上游在 `09:24:55` 提前截断抓取 | 改为按标的参数并发检索并自动降级批量兜底；同时校验 `source_event_time` 是否早于 `09:25:00` 撮合定格并给出根因提示 |
 | 静默降级精准识别 | `data.artifin.ai` 盘中 `quote_type=delayed` 但同时标注 `freshness_status=current` 且 `delay_minutes=0`、`as_of` 秒级新鲜 | 区分“已核验的实时快照”与“真滞后/无回执降级”；若上游声明 `freshness_status=stale/expired` 或无 `current` 且回退 `eod`，立刻判 `DEGRADED` |
 | 盘前未成交与休市 | `09:15-09:25` 等盘前窗口返回 `fallback_reason=NO_TRADE_YET`，或午休/节假日非开市 | 盘前 `NO_TRADE_YET` 不误报现价/延迟异常，集合竞价独立走 09:20 后竞价准确率核对；动态读取 `/internal/market/trade-calendar` 过滤节假日 |
 | 个股停牌隔离 | 标的处于 `suspended/halted` 状态或两源均无开盘价且 `price == prev_close` | 日线完整率豁免停牌日不计入缺失分子，盘中行情豁免缺开盘价与 `as_of` 停滞误报 |
-| 资产类别估值边界 | ETF、指数、亏损/微利股（如 `03690.HK`、`TSLA`）无正值 PE | 仅对 `equity_profitable` 强校验正数 `pe/pe_ttm`，对 `etf`/`index`/`equity_loss_possible` 仅强校验 OHLC |
+| 资产类别估值边界 | ETF、指数、亏损/微利股（如 `03690.HK`、`TSLA`）无正值 PE；上游透传 `quality_flag=degraded` | 仅对 `equity_profitable` 强校验正数 `pe/pe_ttm`，对 `etf`/`index`/`equity_loss_possible` 仅强校验 OHLC，并直接透传上游 `quality_flag` 原值 |
 | 物理不变量与除权跳变 | `NaN/Inf`、`low > high`、现价/开盘价越界 `[low, high]`、负成交量、单日 `>50%` 未经基准确认的极端跳变 | 物理不变量违背及单边极端跳变直接标 `FAILED`；拦截单位错乱或未复权脏数据 |
 | 日线脏数据与冻结 | 同日重复行、未来交易日脏行、连续 `>=3` 天零成交价格冻结（疑似停牌漏标或数据卡死） | 自动识别重复行/冻结段（`DEGRADED`）与未来交易日（`FAILED`），防止整月统计被静默污染 |
-| 收盘写库时钟异常 | 终态日线 `ingested_at` 早于市场收盘时间（`T2 < 0`） | 标 `DEGRADED` 并提示疑似时区错乱或盘中提前标记终版 |
+| 冷启动/回补与写库时钟 | 无服务器冷启动时终态日线缺 `ingested_at`；次日回补覆盖历史 `ingested_at`；写入早于收盘 | 严禁在终态缺 `ingested_at` 时伪造 `checked_at`/`as_of`；`T2 >= 720m` 显式标注疑似次日回补，汇总仅基于最近已完成交易日评分 |
 | 告警风暴熔断与重试 | 平台 `/healthz` 全局宕机引发 A/HK/US 子探针连环报错 | 触发单轮巡检熔断：仅发 1 条根因 `platform_status` P1 告警卡，抑制下级十余张连环卡；若飞书发送失败则保留旧状态并在下次立即重试 |
-| 外部依赖降级可用 | 腾讯财经或交易日历接口偶发不可达 | 行情自动退回单源合法性/时间戳校验，日线按工作日回退推算并在摘要显式标注降级原因 |
+| 外部依赖降级可用 | 腾讯财经与东方财富同时不可达或交易日历接口偶发不可达 | 行情自动退回单源合法性/时间戳校验，日线按工作日回退推算并在摘要显式标注降级原因 |
 | 跨时区与无服务器安全 | 美股 EST/EDT 自动切换；Vercel `/tmp` 懒初始化与状态隔离 | 全程使用 `zoneinfo` 转换本地交易时间；Live 与 Demo 数据在 SQLite 严格隔离，开启 API Key 自动清空演示状态防止虚假恢复卡片 |
 
 ## 快速启动

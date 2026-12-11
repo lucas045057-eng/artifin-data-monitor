@@ -2,6 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from pathlib import Path
+
+import httpx
+import pytest
+
+from artifin_monitor.clients.artifin import ArtifinClient
+from artifin_monitor.clients.reference import TencentRefClient
+from artifin_monitor.config import load_monitor_config
 from artifin_monitor.evaluators.daily import (
     evaluate_daily_completeness,
     evaluate_daily_timeliness,
@@ -12,9 +20,12 @@ from artifin_monitor.models import (
     Market,
     MarketConfig,
     ProbeStatus,
+    ProbeType,
     SymbolConfig,
     ThresholdConfig,
 )
+from artifin_monitor.probes import ProbeContext, get_probe
+from artifin_monitor.storage.sqlite_store import MonitorStore
 
 _DATES = ["2026-12-03", "2026-12-04", "2026-12-07", "2026-12-08", "2026-12-09"]
 
@@ -232,3 +243,91 @@ def test_daily_timeliness_flags_ingested_before_close() -> None:
     assert early_pt.status == ProbeStatus.DEGRADED
     assert early_pt.t2_final_minutes == -20.0
     assert early_pt.note is not None and "早于收盘时间" in early_pt.note
+
+
+@pytest.mark.asyncio
+async def test_daily_timeliness_cold_start_no_ingested_at_and_backfill_annotation(tmp_path: Path) -> None:
+    # Verify >=720m SLA breach explicitly annotates backfill risk, while completeness prints raw quality_flag.
+    us_cfg = MarketConfig(name="美股", timezone="America/New_York", close_time="16:00", daily_sla_minutes=120)
+    backfill_pt = evaluate_daily_timeliness(
+        Market.US,
+        "2026-12-08",
+        us_cfg,
+        t2_final_at="2026-12-10T09:27:34+00:00",
+    )
+    assert backfill_pt.status == ProbeStatus.FAILED
+    assert backfill_pt.note is not None and "疑似次日回补覆盖 ingested_at" in backfill_pt.note
+
+    sym = SymbolConfig(symbol="03690.HK", name="美团-W", asset_class=AssetClass.EQUITY_LOSS_POSSIBLE)
+    comp = evaluate_daily_completeness(
+        sym,
+        Market.HK,
+        ["2026-12-09"],
+        [_bar("2026-12-09", pe=None, quality_flag="degraded")],
+        ThresholdConfig(),
+        today_trade_date="2026-12-10",
+    )
+    assert comp.status == ProbeStatus.DEGRADED
+    assert any("quality_flag=degraded" in msg for msg in comp.issues)
+
+    # Cold-start serverless probe where today's post-close bar is already final with ingested_at=None:
+    # must NOT fabricate delay from checked_at or bar.as_of.
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/internal/market/trade-calendar":
+            return httpx.Response(200, json={"ok": True, "data": ["2026-12-09", "2026-12-10"]})
+        if request.url.path.startswith("/internal/market/daily-bars/"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "data": [
+                        {
+                            "trade_date": "2026-12-09",
+                            "open": 100.0,
+                            "close": 101.0,
+                            "finality": "final",
+                            "ingested_at": "2026-12-09T15:30:00+08:00",
+                        },
+                        {
+                            "trade_date": "2026-12-10",
+                            "open": 101.0,
+                            "close": 102.0,
+                            "finality": "final",
+                            "as_of": "2026-12-10T07:00:00Z",
+                            "ingested_at": None,
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    mon_cfg = load_monitor_config(str(Path(__file__).resolve().parents[1] / "config" / "monitors.yaml"))
+    mon_cfg.markets = {
+        Market.CN: MarketConfig(
+            name="A股",
+            timezone="Asia/Shanghai",
+            close_time="15:00",
+            daily_sla_minutes=90,
+            symbols=[SymbolConfig(symbol="600519.SH", name="贵州茅台", asset_class=AssetClass.EQUITY_PROFITABLE)],
+        )
+    }
+    store = MonitorStore(tmp_path / "cold.db")
+    try:
+        async with ArtifinClient("https://data.artifin.ai", "k", transport=httpx.MockTransport(handler)) as client:
+            ctx = ProbeContext(
+                artifin_client=client,
+                ref_client=TencentRefClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200, text=""))),
+                config=mon_cfg,
+                has_api_key=True,
+                now_utc=datetime(2026, 12, 10, 11, 30, tzinfo=timezone.utc),  # 19:30 CST (way past close + SLA)
+                store=store,
+            )
+            runs = await get_probe(ProbeType.DAILY_TIMELINESS).run(ctx, market=Market.CN)
+        assert len(runs) == 1
+        assert runs[0].status == ProbeStatus.OK
+        points = runs[0].payload["points"]
+        assert points[-1]["trade_date"] == "2026-12-10"
+        assert points[-1]["t2_final_minutes"] is None
+        assert "上游未返回 ingested_at" in (points[-1]["note"] or "")
+    finally:
+        store.close()

@@ -3,7 +3,14 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from artifin_monitor.clients.reference import TencentRefClient, parse_tencent_payload
+from artifin_monitor.clients.reference import (
+    CompositeRefClient,
+    EastmoneyRefClient,
+    TencentRefClient,
+    infer_eastmoney_secid,
+    parse_eastmoney_payload,
+    parse_tencent_payload,
+)
 from artifin_monitor.models import Market
 
 
@@ -128,3 +135,168 @@ async def test_tencent_client_decodes_gb18030_response() -> None:
     assert "600519.SH" in quotes
     assert quotes["600519.SH"].name == "贵州茅台"
     assert quotes["600519.SH"].price == 1530.0
+
+
+def test_parse_eastmoney_payload_cn_hk_us_and_secid_inference() -> None:
+    assert infer_eastmoney_secid("600519.SH", Market.CN) == "1.600519"
+    assert infer_eastmoney_secid("000001.SZ", Market.CN) == "0.000001"
+    assert infer_eastmoney_secid("00700.HK", Market.HK) == "116.00700"
+    assert infer_eastmoney_secid("AAPL", Market.US) == "105.AAPL"
+    assert infer_eastmoney_secid("BABA", Market.US, explicit_secid="106.BABA") == "106.BABA"
+
+    payload = {
+        "data": {
+            "diff": [
+                {
+                    "f13": 1,
+                    "f12": "600519",
+                    "f14": "贵州茅台",
+                    "f2": 1530.47,
+                    "f17": 1538.68,
+                    "f18": 1525.52,
+                    "f15": 1538.68,
+                    "f16": 1510.60,
+                    "f9": "-",
+                    "f124": 1796959336,  # 2026-12-11T11:22:16+08:00
+                },
+                {
+                    "f13": 116,
+                    "f12": "00700",
+                    "f14": "腾讯控股",
+                    "f2": 342.2,
+                    "f17": 345.8,
+                    "f18": 349.4,
+                    "f15": 346.6,
+                    "f16": 339.2,
+                    "f9": 21.5,
+                    "f124": 1796959336,
+                },
+                {
+                    "f13": 105,
+                    "f12": "AAPL",
+                    "f14": "苹果",
+                    "f2": 341.43,
+                    "f17": 348.2,
+                    "f18": 352.27,
+                    "f15": 351.78,
+                    "f16": 340.87,
+                    "f124": 1796936400,
+                },
+            ]
+        }
+    }
+    secid_map = {
+        "1.600519": ("600519.SH", Market.CN),
+        "116.00700": ("00700.HK", Market.HK),
+        "105.AAPL": ("AAPL", Market.US),
+    }
+    parsed = parse_eastmoney_payload(payload, secid_map, "2026-12-11T03:22:18+00:00")
+    assert set(parsed.keys()) == {"600519.SH", "00700.HK", "AAPL"}
+    assert parsed["600519.SH"].source == "eastmoney"
+    assert parsed["600519.SH"].price == 1530.47
+    assert parsed["600519.SH"].pe is None  # "-" normalized safely
+    assert parsed["600519.SH"].as_of == "2026-12-11T11:22:16+08:00"
+    assert parsed["00700.HK"].pe == 21.5
+    assert parsed["AAPL"].as_of is not None and "-05:00" in parsed["AAPL"].as_of
+
+
+@pytest.mark.asyncio
+async def test_composite_ref_client_failover_freshest_hk_and_dual_merge() -> None:
+    tc_body = "\n".join(
+        [
+            _make_tencent_line(
+                "sh600519",
+                name="贵州茅台",
+                price="1530.50",
+                prev_close="1525.52",
+                open_p="1538.68",
+                as_of="20261211112215",
+                high="1538.68",
+                low="1510.60",
+                pe="23.2",
+            ),
+            _make_tencent_line(
+                "hk00700",
+                name="腾讯控股",
+                price="340.00",
+                prev_close="349.40",
+                open_p="345.80",
+                as_of="2026/12/11 11:05:00",  # 17 minutes behind Eastmoney
+                high="346.60",
+                low="339.20",
+                pe="21.5",
+            ),
+        ]
+    )
+    em_payload = {
+        "data": {
+            "diff": [
+                {
+                    "f13": 1,
+                    "f12": "600519",
+                    "f14": "贵州茅台",
+                    "f2": 1530.47,
+                    "f17": 1538.68,
+                    "f18": 1525.52,
+                    "f15": 1538.68,
+                    "f16": 1510.60,
+                    "f124": 1796959336,  # 11:22:16+08:00 (within 1s of Tencent)
+                },
+                {
+                    "f13": 116,
+                    "f12": "00700",
+                    "f14": "腾讯控股",
+                    "f2": 342.20,
+                    "f17": 345.80,
+                    "f18": 349.40,
+                    "f15": 346.60,
+                    "f16": 339.20,
+                    "f124": 1796959336,  # 11:22:16+08:00 real-time
+                },
+            ]
+        }
+    }
+
+    tc_mode = {"fail": False}
+    em_mode = {"fail": False}
+
+    def tc_handler(_req: httpx.Request) -> httpx.Response:
+        if tc_mode["fail"]:
+            return httpx.Response(500, text="tc down")
+        return httpx.Response(200, content=tc_body.encode("gb18030"))
+
+    def em_handler(_req: httpx.Request) -> httpx.Response:
+        if em_mode["fail"]:
+            raise httpx.ReadTimeout("em timeout")
+        return httpx.Response(200, json=em_payload)
+
+    comp = CompositeRefClient(
+        tencent=TencentRefClient(transport=httpx.MockTransport(tc_handler)),
+        eastmoney=EastmoneyRefClient(transport=httpx.MockTransport(em_handler)),
+    )
+    code_map = {
+        "sh600519": ("600519.SH", Market.CN),
+        "hk00700": ("00700.HK", Market.HK),
+    }
+    try:
+        merged = await comp.fetch_quotes(code_map)
+        assert merged["600519.SH"].source == "tencent+eastmoney"
+        assert len(merged["600519.SH"].peers) == 2
+        assert merged["00700.HK"].source == "eastmoney"  # fresher HK wins over stale Tencent
+        assert merged["00700.HK"].price == 342.20
+        assert len(merged["00700.HK"].peers) == 2
+
+        # Tencent 500 -> seamless failover to Eastmoney
+        tc_mode["fail"] = True
+        failover_em = await comp.fetch_quotes(code_map)
+        assert failover_em["600519.SH"].source == "eastmoney"
+        assert failover_em["600519.SH"].price == 1530.47
+
+        # Eastmoney timeout -> seamless failover to Tencent
+        tc_mode["fail"] = False
+        em_mode["fail"] = True
+        failover_tc = await comp.fetch_quotes(code_map)
+        assert failover_tc["600519.SH"].source == "tencent"
+        assert failover_tc["600519.SH"].price == 1530.50
+    finally:
+        await comp.aclose()

@@ -48,6 +48,16 @@ export const PROBE_TYPE_LABEL: Record<ProbeType, string> = {
   platform_status: "平台数据集",
 };
 
+export function refSourceLabel(source: string | null): string {
+  if (!source) return "参考价";
+  const norm = source.toLowerCase();
+  if (norm === "tencent+eastmoney") return "双源(腾讯+东财)";
+  if (norm === "eastmoney+tencent") return "双源(东财+腾讯)";
+  if (norm === "eastmoney") return "东方财富";
+  if (norm === "tencent") return "腾讯财经";
+  return source;
+}
+
 export function quoteTypeLabel(quoteType: string | null): string {
   if (!quoteType) return "未知";
   const normalized = quoteType.toLowerCase();
@@ -290,6 +300,27 @@ export function summarizeIssues(issues: string[]): {
       pushTag("缺失当日竞价", "failed");
       continue;
     }
+    const auctionOpenMatch = /竞价参考价与正式开盘价偏差\s*([+-]?[\d.]+%)(?:\s*>\s*([\d.]+)%)?/.exec(msg);
+    if (auctionOpenMatch) {
+      const pctStr = auctionOpenMatch[1] ?? "";
+      const limitStr = auctionOpenMatch[2];
+      const absVal = Math.abs(Number.parseFloat(pctStr));
+      const limitVal = limitStr ? Number.parseFloat(limitStr) : 0.1;
+      const tone: "failed" | "degraded" =
+        limitVal >= 0.18 || absVal > 0.2 ? "failed" : "degraded";
+      pushTag(`竞价偏差 ${pctStr}`, tone);
+      if (msg.includes("早于 09:25:00 撮合定格")) {
+        pushTag("09:24提前截断", "degraded");
+      }
+      continue;
+    }
+    const auctionRefMatch = /竞价参考价与基准开盘价偏差\s*([+-]?[\d.]+%)/.exec(msg);
+    if (auctionRefMatch) {
+      const pctStr = auctionRefMatch[1] ?? "";
+      const absVal = Math.abs(Number.parseFloat(pctStr));
+      pushTag(`vs基准 ${pctStr}`, absVal > 0.2 ? "failed" : "degraded");
+      continue;
+    }
     const peMissingMatch = /有\s*(\d+)\s*个交易日缺失\s*PE（完整率\s*([\d.]+)%）/.exec(msg);
     if (peMissingMatch) {
       const days = peMissingMatch[1] ?? "";
@@ -310,14 +341,22 @@ export function summarizeIssues(issues: string[]): {
       pushTag(`OHLC残缺 ${ohlcBadMatch[1]}天`, "failed");
       continue;
     }
-    const qualityFlagMatch = /有\s*(\d+)\s*个交易日存在质量标记异常/.exec(msg);
+    const qualityFlagMatch = /有\s*(\d+)\s*个交易日存在质量标记异常(?:（上游返回\s*quality_flag=([^）]+)）)?/.exec(msg);
     if (qualityFlagMatch) {
-      pushTag(`质量异常 ${qualityFlagMatch[1]}天`, "degraded");
+      const days = qualityFlagMatch[1] ?? "";
+      const rawFlag = qualityFlagMatch[2]?.trim();
+      pushTag(
+        rawFlag ? `上游标记 ${rawFlag} · ${days}天` : `质量异常 ${days}天`,
+        "degraded"
+      );
       continue;
     }
     const t2SevereMatch = /终版严重超时：([\d.]+)\s*分钟/.exec(msg);
     if (t2SevereMatch) {
       pushTag(`T2严重超时 ${t2SevereMatch[1]}m`, "failed");
+      if (msg.includes("疑似次日回补覆盖")) {
+        pushTag("疑似回补", "degraded");
+      }
       continue;
     }
     const t2WarnMatch = /终版落地超时：([\d.]+)\s*分钟/.exec(msg);

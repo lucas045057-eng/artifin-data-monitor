@@ -11,6 +11,7 @@ import {
   formatVolume,
   quoteTypeLabel,
   quoteTypeTone,
+  refSourceLabel,
   summarizeIssues,
 } from "../format";
 import type {
@@ -303,7 +304,7 @@ export function QuoteMonitorCard({
                       <div className="price-compare-grid num">
                         <div className="compare-cell">
                           <span className="metric-key">
-                            现价 vs {item.ref_source ?? "参考价"}
+                            现价 vs {refSourceLabel(item.ref_source)}
                           </span>
                           <div className="compare-values">
                             <strong>
@@ -446,7 +447,7 @@ export function QuoteMonitorCard({
                             </div>
                             <div className="table-sub">
                               {formatPrice(item.ref_price, item.asset_class)}
-                              {item.ref_source ? ` (${item.ref_source})` : ""}
+                              {item.ref_source ? ` (${refSourceLabel(item.ref_source)})` : ""}
                             </div>
                           </td>
                           <td className="col-num num">

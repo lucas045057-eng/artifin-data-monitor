@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any, ClassVar, Protocol, TypeVar
 
 from artifin_monitor.clients.artifin import ArtifinClient
-from artifin_monitor.clients.reference import TencentRefClient
+from artifin_monitor.clients.reference import ReferenceQuoteClient
 from artifin_monitor.models import Market, MonitorConfig, ProbeRunRecord, ProbeType, ReferenceQuote
 
 
@@ -30,7 +30,7 @@ class TimelinessStoreProtocol(Protocol):
 @dataclass
 class ProbeContext:
     artifin_client: ArtifinClient
-    ref_client: TencentRefClient
+    ref_client: ReferenceQuoteClient
     config: MonitorConfig
     has_api_key: bool
     now_utc: datetime

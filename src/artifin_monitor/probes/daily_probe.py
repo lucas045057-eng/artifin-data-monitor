@@ -238,11 +238,24 @@ class DailyTimelinessProbe:
                 is_pre_close_today = is_today and ctx.now_utc < today_close_utc
 
                 if bar is not None and not is_pre_close_today:
-                    if is_today:
-                        observed_ts: str | None = bar.ingested_at or bar.as_of or checked_at
+                    if bar.ingested_at:
+                        observed_ts: str | None = bar.ingested_at
+                    elif is_today:
+                        existing_obs = (
+                            ctx.store.get_timeliness_observation(mkt, trade_date)
+                            if ctx.store is not None
+                            else None
+                        )
+                        # Only fall back to observation wall-clock when watching provisional->final transition;
+                        # never fabricate T2 from cold-start checked_at or bar.as_of when final bar lacks ingested_at.
+                        observed_ts = (
+                            checked_at
+                            if (finality_norm == "provisional" or existing_obs is not None)
+                            else None
+                        )
                     else:
                         # Historical bars must not fabricate today's checked_at or market close as_of.
-                        observed_ts = bar.ingested_at
+                        observed_ts = None
 
                     if observed_ts is not None:
                         if ctx.store is not None:
@@ -275,7 +288,7 @@ class DailyTimelinessProbe:
                         ingested_at = tracked.get("ingested_at")
 
                 bar_final_present = bool(
-                    bar is not None and not is_today and finality_norm != "provisional"
+                    bar is not None and not is_pre_close_today and finality_norm != "provisional"
                 )
                 point = evaluate_daily_timeliness(
                     mkt,
@@ -295,16 +308,27 @@ class DailyTimelinessProbe:
             if not ok:
                 overall = ProbeStatus.FAILED
                 issues.append(f"{anchor.symbol} 日线获取失败：{err}")
-            for pt in points:
-                overall = escalate_status(overall, pt.status)
-                if pt.status != ProbeStatus.OK:
-                    issues.append(f"{pt.trade_date}: {pt.note or pt.status.value}")
 
-            latest_t2 = next(
-                (p.t2_final_minutes for p in reversed(points) if p.t2_final_minutes is not None),
-                None,
-            )
-            t2_label = f"{latest_t2:.1f} 分钟" if latest_t2 is not None else "待落地"
+            def _is_pre_close(pt: DailyTimelinessPoint) -> bool:
+                return pt.t2_final_minutes is None and pt.status == ProbeStatus.OK and pt.note == "尚未收盘"
+
+            non_pre_close = [pt for pt in points if not _is_pre_close(pt)]
+            actionable_point = non_pre_close[-1] if non_pre_close else (points[-1] if points else None)
+            if actionable_point is not None:
+                overall = escalate_status(overall, actionable_point.status)
+                if actionable_point.status != ProbeStatus.OK:
+                    issues.append(
+                        f"{actionable_point.trade_date}: {actionable_point.note or actionable_point.status.value}"
+                    )
+
+            latest_t2 = actionable_point.t2_final_minutes if actionable_point is not None else None
+            if latest_t2 is not None:
+                t2_label = f"{latest_t2:.1f} 分钟"
+            elif actionable_point is not None and _is_pre_close(actionable_point):
+                t2_label = "尚未收盘"
+            else:
+                t2_label = "待落地"
+            date_tag = f"{actionable_point.trade_date} " if actionable_point is not None else ""
             cal_suffix = "（交易日历接口异常，已降级按工作日推算）" if used_fallback_calendar else ""
             records.append(
                 ProbeRunRecord(
@@ -313,7 +337,7 @@ class DailyTimelinessProbe:
                     market=mkt,
                     status=overall,
                     latency_ms=elapsed_ms,
-                    summary=f"{market_cfg.name or mkt.value}日线时效（SLA {market_cfg.daily_sla_minutes} 分钟）：最新 T2 {t2_label}{cal_suffix}",
+                    summary=f"{market_cfg.name or mkt.value}日线时效（SLA {market_cfg.daily_sla_minutes} 分钟）：{date_tag}T2 {t2_label}{cal_suffix}",
                     issues=issues,
                     is_demo=False,
                     checked_at=checked_at,

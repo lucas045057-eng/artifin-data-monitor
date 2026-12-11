@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from artifin_monitor.clients.reference import CompositeRefClient
 from artifin_monitor.evaluators.quote import (
     determine_time_slot,
     escalate_status,
@@ -32,26 +33,36 @@ from artifin_monitor.probes.base import ProbeContext, register_probe
 
 async def _ensure_ref_quotes(ctx: ProbeContext, markets: list[Market]) -> bool:
     missing_code_map: dict[str, tuple[str, Market]] = {}
+    secid_overrides: dict[str, str] = {}
     expected_ref = False
     for market in markets:
         market_cfg = ctx.config.markets.get(market)
         if market_cfg is None:
             continue
         for sym in market_cfg.symbols:
-            if sym.tencent_code:
+            if sym.tencent_code or sym.eastmoney_secid:
                 expected_ref = True
                 if sym.symbol not in ctx.ref_quotes_cache:
-                    missing_code_map[sym.tencent_code] = (sym.symbol, market)
+                    code_key = sym.tencent_code or sym.symbol
+                    missing_code_map[code_key] = (sym.symbol, market)
+                    if sym.eastmoney_secid:
+                        secid_overrides[sym.symbol] = sym.eastmoney_secid
     if not missing_code_map:
         return not expected_ref or any(
             sym.symbol in ctx.ref_quotes_cache
             for m in markets
             if (cfg := ctx.config.markets.get(m)) is not None
             for sym in cfg.symbols
-            if sym.tencent_code
+            if sym.tencent_code or sym.eastmoney_secid
         )
     try:
-        fetched = await ctx.ref_client.fetch_quotes(missing_code_map)
+        if isinstance(ctx.ref_client, CompositeRefClient):
+            fetched = await ctx.ref_client.fetch_quotes(
+                missing_code_map,
+                secid_overrides=secid_overrides,
+            )
+        else:
+            fetched = await ctx.ref_client.fetch_quotes(missing_code_map)
         ctx.ref_quotes_cache.update(fetched)
         return bool(ctx.ref_quotes_cache)
     except httpx.HTTPError:
@@ -249,14 +260,47 @@ class CallAuctionProbe:
                 if sym.asset_class in {AssetClass.EQUITY_PROFITABLE, AssetClass.EQUITY_LOSS_POSSIBLE}
             ]
 
-            rows_res = await ctx.artifin_client.get_call_auction_rows(
-                limit=1000,
-                include_total=False,
+            per_sym_results = await asyncio.gather(
+                *(
+                    ctx.artifin_client.get_call_auction_rows(
+                        symbol=sym.symbol,
+                        start_date=local_today,
+                        end_date=local_today,
+                        limit=20,
+                        include_total=False,
+                    )
+                    for sym in equity_symbols
+                )
+            )
+            all_rows: list[CallAuctionRowRaw] = []
+            any_sym_ok = False
+            all_422 = bool(per_sym_results) and all(
+                not res.ok and res.status_code == 422 for res in per_sym_results
+            )
+            for res in per_sym_results:
+                if res.ok:
+                    any_sym_ok = True
+                    if res.data:
+                        all_rows.extend(res.data)
+
+            bulk_res = None
+            if all_422 or not any_sym_ok:
+                bulk_res = await ctx.artifin_client.get_call_auction_rows(
+                    limit=1000,
+                    include_total=False,
+                )
+                if bulk_res.ok and bulk_res.data:
+                    all_rows.extend(bulk_res.data)
+
+            rows_ok = any_sym_ok or bool(bulk_res and bulk_res.ok)
+            first_err_res = bulk_res if bulk_res is not None and not bulk_res.ok else next(
+                (res for res in per_sym_results if not res.ok),
+                per_sym_results[0] if per_sym_results else None,
             )
 
             rows_by_symbol: dict[str, CallAuctionRowRaw] = {}
-            if rows_res.ok and rows_res.data:
-                for row in rows_res.data:
+            if all_rows:
+                for row in all_rows:
                     if row.trade_date[:10] != local_today:
                         continue
                     existing = rows_by_symbol.get(row.symbol)
@@ -267,15 +311,19 @@ class CallAuctionProbe:
                     new_is_open = (row.auction_session or "").lower() == "opening"
                     if new_is_open and not cur_is_open:
                         rows_by_symbol[row.symbol] = row
-                    elif new_is_open == cur_is_open and (row.observed_at or row.source_event_time or "") >= (
-                        existing.observed_at or existing.source_event_time or ""
+                    elif new_is_open == cur_is_open and (
+                        row.source_event_time or "",
+                        row.observed_at or "",
+                    ) >= (
+                        existing.source_event_time or "",
+                        existing.observed_at or "",
                     ):
                         rows_by_symbol[row.symbol] = row
 
             matched_configured = [sym for sym in equity_symbols if sym.symbol in rows_by_symbol]
             if matched_configured:
-                target_symbols = matched_configured
-            elif rows_res.ok and rows_by_symbol:
+                target_symbols = equity_symbols
+            elif rows_ok and rows_by_symbol:
                 target_symbols = []
                 for sym_code in list(rows_by_symbol.keys())[:3]:
                     row = rows_by_symbol[sym_code]
@@ -287,16 +335,31 @@ class CallAuctionProbe:
                             name=row.name or sym_code,
                             asset_class=AssetClass.EQUITY_PROFITABLE,
                             tencent_code=t_code,
+                            eastmoney_secid=(
+                                f"{'1' if sym_code.endswith('.SH') else '0'}.{sym_code.split('.')[0]}"
+                                if prefix
+                                else None
+                            ),
                         )
                     )
-                missing_ref_map = {
-                    s.tencent_code: (s.symbol, mkt)
-                    for s in target_symbols
-                    if s.tencent_code and s.symbol not in ctx.ref_quotes_cache
-                }
+                missing_ref_map: dict[str, tuple[str, Market]] = {}
+                missing_secids: dict[str, str] = {}
+                for s in target_symbols:
+                    if s.tencent_code and s.symbol not in ctx.ref_quotes_cache:
+                        missing_ref_map[s.tencent_code] = (s.symbol, mkt)
+                        if s.eastmoney_secid:
+                            missing_secids[s.symbol] = s.eastmoney_secid
                 if missing_ref_map:
                     try:
-                        ctx.ref_quotes_cache.update(await ctx.ref_client.fetch_quotes(missing_ref_map))
+                        if isinstance(ctx.ref_client, CompositeRefClient):
+                            ctx.ref_quotes_cache.update(
+                                await ctx.ref_client.fetch_quotes(
+                                    missing_ref_map,
+                                    secid_overrides=missing_secids,
+                                )
+                            )
+                        else:
+                            ctx.ref_quotes_cache.update(await ctx.ref_client.fetch_quotes(missing_ref_map))
                     except httpx.HTTPError:
                         pass
             else:
@@ -340,10 +403,10 @@ class CallAuctionProbe:
             elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
             overall = ProbeStatus.OK
             issues: list[str] = []
-            if not rows_res.ok:
+            if not rows_ok and first_err_res is not None:
                 overall = ProbeStatus.FAILED
                 issues.append(
-                    f"集合竞价接口请求失败：{rows_res.error_code}（{rows_res.error_message}）"
+                    f"集合竞价接口请求失败：{first_err_res.error_code}（{first_err_res.error_message}）"
                 )
             for item in items:
                 overall = escalate_status(overall, item.status)
@@ -351,13 +414,19 @@ class CallAuctionProbe:
                     issues.append(f"{item.symbol}: {issue}")
 
             ok_count = sum(1 for item in items if item.status == ProbeStatus.OK)
+            latencies_ca = [res.latency_ms for res in per_sym_results if res.ok and res.latency_ms]
+            ca_latency = (
+                _p95(latencies_ca)
+                if latencies_ca
+                else (bulk_res.latency_ms if bulk_res and bulk_res.latency_ms else elapsed_ms)
+            )
             records.append(
                 ProbeRunRecord(
                     run_id=uuid.uuid4().hex[:12],
                     probe_type=self.probe_type,
                     market=mkt,
                     status=overall,
-                    latency_ms=rows_res.latency_ms or elapsed_ms,
+                    latency_ms=ca_latency,
                     summary=f"{market_cfg.name or mkt.value}集合竞价（{local_today}）：{ok_count}/{len(items)} 正常",
                     issues=issues,
                     is_demo=False,

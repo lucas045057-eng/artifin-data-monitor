@@ -90,6 +90,7 @@ def evaluate_daily_completeness(
     ohlc_bad_dates: list[str] = []
     pe_missing_dates: list[str] = []
     quality_flagged_dates: list[str] = []
+    quality_flag_values: list[str] = []
     days: list[DailyDayCell] = []
 
     for trade_date in ordered_dates:
@@ -229,6 +230,9 @@ def evaluate_daily_completeness(
         if q_flag and q_flag not in _CLEAN_QUALITY_FLAGS:
             if trade_date not in quality_flagged_dates:
                 quality_flagged_dates.append(trade_date)
+            raw_flag = (bar.quality_flag or "").strip()
+            if raw_flag and raw_flag not in quality_flag_values:
+                quality_flag_values.append(raw_flag)
             cell_issues.append(f"质量标记异常：{bar.quality_flag}")
             if q_flag in _SEVERE_QUALITY_FLAGS:
                 cell_status = "failed"
@@ -300,8 +304,13 @@ def evaluate_daily_completeness(
     if quality_flagged_dates:
         has_severe = any(day.status == "failed" for day in days if day.trade_date in quality_flagged_dates)
         status = escalate_status(status, ProbeStatus.FAILED if has_severe else ProbeStatus.DEGRADED)
+        flag_suffix = (
+            f"（上游返回 quality_flag={'/'.join(quality_flag_values[:3])}）"
+            if quality_flag_values
+            else ""
+        )
         issues.append(
-            f"有 {len(quality_flagged_dates)} 个交易日存在质量标记异常：{', '.join(quality_flagged_dates[:5])}"
+            f"有 {len(quality_flagged_dates)} 个交易日存在质量标记异常{flag_suffix}：{', '.join(quality_flagged_dates[:5])}"
         )
 
     if duplicate_dates:
@@ -387,7 +396,13 @@ def evaluate_daily_timeliness(
             note = f"终版落地超时：{t2_minutes:.1f} 分钟 > SLA {sla} 分钟"
         else:
             status = ProbeStatus.FAILED
-            note = f"终版严重超时：{t2_minutes:.1f} 分钟 > {sla * 1.5:.0f} 分钟"
+            if t2_minutes >= 720.0:
+                note = (
+                    f"终版严重超时：{t2_minutes:.1f} 分钟 > {sla * 1.5:.0f} 分钟"
+                    "（>12h，疑似次日回补覆盖 ingested_at）"
+                )
+            else:
+                note = f"终版严重超时：{t2_minutes:.1f} 分钟 > {sla * 1.5:.0f} 分钟"
     elif bar_final_present:
         status = ProbeStatus.OK
         note = "终版已落地（上游未返回 ingested_at 时间戳）"

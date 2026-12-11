@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+import math
 import re
 from datetime import datetime, timezone
+from typing import Any, Mapping, Protocol
 from zoneinfo import ZoneInfo
 
 import httpx
 
-from artifin_monitor.models import Market, MarketConfig, ReferenceQuote
+from artifin_monitor.models import Market, MarketConfig, ReferenceQuote, ReferenceQuotePeer
 
 _LINE_PATTERN = re.compile(r'v_([A-Za-z0-9_.]+)="([^"]*)"')
 
@@ -34,15 +37,20 @@ def infer_market_from_tencent_code(code: str) -> Market:
     raise ValueError(f"Cannot infer market from Tencent code: {code!r}")
 
 
-def _parse_float(raw: str | None, *, positive_only: bool = False) -> float | None:
-    if raw is None:
+def _parse_float(raw: Any, *, positive_only: bool = False) -> float | None:
+    if raw is None or isinstance(raw, bool):
         return None
-    cleaned = raw.strip()
-    if not cleaned or cleaned in {"-", "--", "N/A", "null"}:
-        return None
-    try:
-        value = float(cleaned)
-    except ValueError:
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+    else:
+        cleaned = str(raw).strip()
+        if not cleaned or cleaned in {"-", "--", "N/A", "null"}:
+            return None
+        try:
+            value = float(cleaned)
+        except ValueError:
+            return None
+    if not math.isfinite(value):
         return None
     if positive_only and value <= 0:
         return None
@@ -126,6 +134,404 @@ def parse_tencent_payload(
         )
 
     return results
+
+
+class ReferenceQuoteClient(Protocol):
+    async def fetch_quotes(
+        self,
+        code_to_symbol_map: dict[str, str | tuple[str, Market] | tuple[Market, str]],
+    ) -> dict[str, ReferenceQuote]: ...
+
+    async def fetch_for_markets(
+        self,
+        markets: dict[Market, MarketConfig],
+        selected_markets: list[Market] | None = None,
+    ) -> dict[str, ReferenceQuote]: ...
+
+    async def aclose(self) -> None: ...
+
+
+def infer_eastmoney_secid(
+    symbol: str,
+    market: Market,
+    explicit_secid: str | None = None,
+) -> str | None:
+    """Resolve an Eastmoney Push2 secid from explicit config or symbol/market."""
+    if explicit_secid and explicit_secid.strip():
+        return explicit_secid.strip()
+    upper = symbol.strip().upper()
+    if not upper:
+        return None
+    if market == Market.CN:
+        if upper.endswith(".SH"):
+            return f"1.{upper[:-3]}"
+        if upper.endswith(".SZ"):
+            return f"0.{upper[:-3]}"
+        if upper.endswith(".BJ"):
+            return f"0.{upper[:-3]}"
+        if upper.isdigit():
+            prefix = "1" if upper.startswith(("6", "5", "9")) else "0"
+            return f"{prefix}.{upper}"
+        return None
+    if market == Market.HK:
+        code = upper[:-3] if upper.endswith(".HK") else upper
+        digits = "".join(ch for ch in code if ch.isdigit())
+        return f"116.{digits.zfill(5)}" if digits else None
+    if market == Market.US:
+        ticker = upper[:-3] if upper.endswith(".US") else upper
+        return f"105.{ticker}"
+    return None
+
+
+def _parse_eastmoney_timestamp(raw: Any, market: Market) -> str | None:
+    val = _parse_float(raw, positive_only=True)
+    if val is None or val <= 1_000_000_000:
+        return None
+    tz = ZoneInfo(_MARKET_TIMEZONES[market])
+    try:
+        return datetime.fromtimestamp(val, tz=timezone.utc).astimezone(tz).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def parse_eastmoney_payload(
+    payload: Mapping[str, Any],
+    secid_to_symbol_map: dict[str, tuple[str, Market]],
+    fetched_at: str | None = None,
+) -> dict[str, ReferenceQuote]:
+    """Parse Eastmoney Push2 ulist JSON payload into ReferenceQuote objects keyed by symbol."""
+    resolved_fetched_at = fetched_at or datetime.now(timezone.utc).isoformat()
+    data_obj = payload.get("data")
+    if not isinstance(data_obj, Mapping):
+        return {}
+    diff_raw = data_obj.get("diff")
+    if isinstance(diff_raw, list):
+        items = diff_raw
+    elif isinstance(diff_raw, Mapping):
+        items = list(diff_raw.values())
+    else:
+        return {}
+
+    upper_lookup = {k.upper(): v for k, v in secid_to_symbol_map.items()}
+    results: dict[str, ReferenceQuote] = {}
+
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        f13 = item.get("f13")
+        f12 = item.get("f12")
+        if f13 is None or f12 is None:
+            continue
+        secid = f"{f13}.{str(f12).strip()}"
+        mapping = secid_to_symbol_map.get(secid) or upper_lookup.get(secid.upper())
+        if mapping is None:
+            continue
+        symbol, market = mapping
+        raw_name = item.get("f14")
+        name = str(raw_name).strip() if raw_name is not None and str(raw_name).strip() else None
+        price = _parse_float(item.get("f2"), positive_only=True)
+        prev_close = _parse_float(item.get("f18"), positive_only=True)
+        open_price = _parse_float(item.get("f17"), positive_only=True)
+        high = _parse_float(item.get("f15"), positive_only=True)
+        low = _parse_float(item.get("f16"), positive_only=True)
+        pe = _parse_float(item.get("f9"), positive_only=False)
+        as_of = _parse_eastmoney_timestamp(item.get("f124"), market)
+
+        results[symbol] = ReferenceQuote(
+            source="eastmoney",
+            symbol=symbol,
+            market=market,
+            name=name,
+            price=price,
+            prev_close=prev_close,
+            open=open_price,
+            high=high,
+            low=low,
+            pe=pe,
+            as_of=as_of,
+            fetched_at=resolved_fetched_at,
+        )
+
+    return results
+
+
+class EastmoneyRefClient:
+    """Async backup benchmark quote client against Eastmoney Push2."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "https://push2.eastmoney.com",
+        timeout: float = 6.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._client = httpx.AsyncClient(
+            base_url=base_url.rstrip("/"),
+            timeout=timeout,
+            transport=transport,
+            headers={
+                "Referer": "https://quote.eastmoney.com/",
+                "User-Agent": "Mozilla/5.0",
+            },
+        )
+
+    async def __aenter__(self) -> EastmoneyRefClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def fetch_by_secids(
+        self,
+        secid_to_symbol_map: dict[str, tuple[str, Market]],
+    ) -> dict[str, ReferenceQuote]:
+        if not secid_to_symbol_map:
+            return {}
+        response = await self._client.get(
+            "/api/qt/ulist.np/get",
+            params={
+                "fltt": 2,
+                "invt": 2,
+                "fields": "f2,f9,f12,f13,f14,f15,f16,f17,f18,f124",
+                "secids": ",".join(secid_to_symbol_map.keys()),
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, Mapping):
+            return {}
+        fetched_at = datetime.now(timezone.utc).isoformat()
+        return parse_eastmoney_payload(payload, secid_to_symbol_map, fetched_at)
+
+    async def fetch_quotes(
+        self,
+        code_to_symbol_map: dict[str, str | tuple[str, Market] | tuple[Market, str]],
+    ) -> dict[str, ReferenceQuote]:
+        if not code_to_symbol_map:
+            return {}
+        secid_map: dict[str, tuple[str, Market]] = {}
+        for code, mapping_val in code_to_symbol_map.items():
+            symbol, market = _resolve_code_mapping(code, mapping_val)
+            secid = infer_eastmoney_secid(symbol, market)
+            if secid:
+                secid_map[secid] = (symbol, market)
+        return await self.fetch_by_secids(secid_map)
+
+    async def fetch_for_markets(
+        self,
+        markets: dict[Market, MarketConfig],
+        selected_markets: list[Market] | None = None,
+    ) -> dict[str, ReferenceQuote]:
+        secid_map: dict[str, tuple[str, Market]] = {}
+        target_markets = selected_markets if selected_markets is not None else list(markets.keys())
+        for market in target_markets:
+            market_cfg = markets.get(market)
+            if market_cfg is None:
+                continue
+            for sym in market_cfg.symbols:
+                secid = infer_eastmoney_secid(sym.symbol, market, sym.eastmoney_secid)
+                if secid:
+                    secid_map[secid] = (sym.symbol, market)
+        return await self.fetch_by_secids(secid_map)
+
+
+def _parse_ref_dt(raw: str | None, market: Market) -> datetime | None:
+    if not raw or not raw.strip():
+        return None
+    cleaned = raw.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=ZoneInfo(_MARKET_TIMEZONES[market]))
+    return parsed.astimezone(timezone.utc)
+
+
+def merge_reference_quotes(
+    by_source: list[dict[str, ReferenceQuote]],
+) -> dict[str, ReferenceQuote]:
+    """Merge multi-source external quotes with freshest-source priority and peer metadata."""
+    grouped: dict[str, list[ReferenceQuote]] = {}
+    for source_map in by_source:
+        for sym, quote in source_map.items():
+            grouped.setdefault(sym, []).append(quote)
+
+    merged: dict[str, ReferenceQuote] = {}
+    source_rank = {"tencent": 0, "eastmoney": 1}
+
+    for sym, raw_candidates in grouped.items():
+        valid_price_candidates = [q for q in raw_candidates if q.price is not None and q.price > 0]
+        candidates = valid_price_candidates or raw_candidates
+        if not candidates:
+            continue
+
+        if len(candidates) == 1:
+            q = candidates[0]
+            merged[sym] = q.model_copy(
+                update={
+                    "peers": [
+                        ReferenceQuotePeer(
+                            source=q.source,
+                            price=q.price,
+                            prev_close=q.prev_close,
+                            open=q.open,
+                            as_of=q.as_of,
+                        )
+                    ]
+                }
+            )
+            continue
+
+        def _sort_key(q: ReferenceQuote) -> tuple[float, int]:
+            dt = _parse_ref_dt(q.as_of, q.market)
+            ts = dt.timestamp() if dt is not None else -1.0
+            return (-ts, source_rank.get(q.source, 99))
+
+        sorted_quotes = sorted(candidates, key=_sort_key)
+        primary = sorted_quotes[0]
+        secondary = sorted_quotes[1]
+        primary_dt = _parse_ref_dt(primary.as_of, primary.market)
+        secondary_dt = _parse_ref_dt(secondary.as_of, secondary.market)
+
+        is_secondary_stale = bool(
+            primary_dt is not None
+            and secondary_dt is not None
+            and (primary_dt - secondary_dt).total_seconds() > 120.0
+        )
+
+        def _pick(attr: str) -> Any:
+            val = getattr(primary, attr)
+            if val is not None:
+                return val
+            for other in sorted_quotes[1:]:
+                alt = getattr(other, attr)
+                if alt is not None:
+                    return alt
+            return None
+
+        if is_secondary_stale:
+            source_label = primary.source
+            merged_price = primary.price
+            merged_high = primary.high
+            merged_low = primary.low
+            merged_as_of = primary.as_of
+        else:
+            source_names = {q.source for q in sorted_quotes}
+            if source_names == {"tencent", "eastmoney"}:
+                source_label = "tencent+eastmoney"
+            else:
+                source_label = "+".join(q.source for q in sorted_quotes)
+            merged_price = _pick("price")
+            merged_high = _pick("high")
+            merged_low = _pick("low")
+            merged_as_of = _pick("as_of")
+
+        peers = [
+            ReferenceQuotePeer(
+                source=q.source,
+                price=q.price,
+                prev_close=q.prev_close,
+                open=q.open,
+                as_of=q.as_of,
+            )
+            for q in sorted_quotes
+        ]
+
+        merged[sym] = ReferenceQuote(
+            source=source_label,
+            symbol=primary.symbol,
+            market=primary.market,
+            name=_pick("name"),
+            price=merged_price,
+            prev_close=_pick("prev_close"),
+            open=_pick("open"),
+            high=merged_high,
+            low=merged_low,
+            pe=_pick("pe"),
+            as_of=merged_as_of,
+            fetched_at=primary.fetched_at,
+            peers=peers,
+        )
+
+    return merged
+
+
+class CompositeRefClient:
+    """Concurrent multi-source benchmark client pairing Tencent Finance and Eastmoney."""
+
+    def __init__(
+        self,
+        *,
+        tencent: TencentRefClient | None = None,
+        eastmoney: EastmoneyRefClient | None = None,
+        timeout: float = 6.0,
+    ) -> None:
+        effective_timeout = min(timeout, 6.0)
+        self._owns_tencent = tencent is None
+        self._owns_eastmoney = eastmoney is None
+        self.tencent = tencent or TencentRefClient(timeout=effective_timeout)
+        self.eastmoney = eastmoney or EastmoneyRefClient(timeout=effective_timeout)
+
+    async def __aenter__(self) -> CompositeRefClient:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._owns_tencent:
+            await self.tencent.aclose()
+        if self._owns_eastmoney:
+            await self.eastmoney.aclose()
+
+    async def fetch_quotes(
+        self,
+        code_to_symbol_map: dict[str, str | tuple[str, Market] | tuple[Market, str]],
+        *,
+        secid_overrides: dict[str, str] | None = None,
+    ) -> dict[str, ReferenceQuote]:
+        if not code_to_symbol_map:
+            return {}
+        secid_map: dict[str, tuple[str, Market]] = {}
+        overrides = secid_overrides or {}
+        for code, mapping_val in code_to_symbol_map.items():
+            symbol, market = _resolve_code_mapping(code, mapping_val)
+            secid = infer_eastmoney_secid(symbol, market, overrides.get(symbol))
+            if secid:
+                secid_map[secid] = (symbol, market)
+
+        tc_res, em_res = await asyncio.gather(
+            self.tencent.fetch_quotes(code_to_symbol_map),
+            self.eastmoney.fetch_by_secids(secid_map),
+            return_exceptions=True,
+        )
+        dicts: list[dict[str, ReferenceQuote]] = []
+        if isinstance(tc_res, dict):
+            dicts.append(tc_res)
+        if isinstance(em_res, dict):
+            dicts.append(em_res)
+        return merge_reference_quotes(dicts)
+
+    async def fetch_for_markets(
+        self,
+        markets: dict[Market, MarketConfig],
+        selected_markets: list[Market] | None = None,
+    ) -> dict[str, ReferenceQuote]:
+        tc_res, em_res = await asyncio.gather(
+            self.tencent.fetch_for_markets(markets, selected_markets),
+            self.eastmoney.fetch_for_markets(markets, selected_markets),
+            return_exceptions=True,
+        )
+        dicts: list[dict[str, ReferenceQuote]] = []
+        if isinstance(tc_res, dict):
+            dicts.append(tc_res)
+        if isinstance(em_res, dict):
+            dicts.append(em_res)
+        return merge_reference_quotes(dicts)
 
 
 class TencentRefClient:

@@ -332,6 +332,7 @@ class ArtifinClient:
         end_date: str | None = None,
         limit: int = 500,
         subject_key: str | None = None,
+        symbol: str | None = None,
         include_total: bool = False,
     ) -> FetchResult[list[CallAuctionRowRaw]]:
         params: dict[str, Any] = {
@@ -344,6 +345,8 @@ class ArtifinClient:
             params["end_date"] = end_date
         if subject_key:
             params["subject_key"] = subject_key
+        if symbol:
+            params["symbol"] = symbol
         raw = await self._request_json(
             "/v1/datasets/cn_stock_call_auction/rows",
             params=params,

@@ -73,14 +73,29 @@ function scrollToSectionDelayed(id: string): void {
 function latestTimelinessPerMarket(
   points: DailyTimelinessPoint[]
 ): DailyTimelinessPoint[] {
-  const byMarket = new Map<Market, DailyTimelinessPoint>();
+  const byMarket = new Map<Market, DailyTimelinessPoint[]>();
   for (const pt of points) {
-    const prev = byMarket.get(pt.market);
-    if (!prev || pt.trade_date >= prev.trade_date) {
-      byMarket.set(pt.market, pt);
+    const arr = byMarket.get(pt.market) ?? [];
+    arr.push(pt);
+    byMarket.set(pt.market, arr);
+  }
+  const result: DailyTimelinessPoint[] = [];
+  for (const mktPts of byMarket.values()) {
+    const sorted = [...mktPts].sort((a, b) => a.trade_date.localeCompare(b.trade_date));
+    const actionable = sorted.filter(
+      (p) =>
+        !(
+          p.t2_final_minutes === null &&
+          p.status === "ok" &&
+          (p.note ?? "").includes("尚未收盘")
+        )
+    );
+    const chosen = actionable[actionable.length - 1] ?? sorted[sorted.length - 1];
+    if (chosen) {
+      result.push(chosen);
     }
   }
-  return Array.from(byMarket.values());
+  return result;
 }
 
 export function DemoOverviewBanner({

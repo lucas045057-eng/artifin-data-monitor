@@ -11,7 +11,11 @@ import uvicorn
 
 from artifin_monitor.api import create_app
 from artifin_monitor.clients.artifin import ArtifinClient
-from artifin_monitor.clients.reference import TencentRefClient
+from artifin_monitor.clients.reference import (
+    CompositeRefClient,
+    EastmoneyRefClient,
+    TencentRefClient,
+)
 from artifin_monitor.config import AppSettings, load_monitor_config
 from artifin_monitor.models import DashboardSnapshot, Market, ProbeStatus, ProbeType
 from artifin_monitor.service import MonitorService
@@ -157,16 +161,47 @@ async def _cmd_probe_live(_args: argparse.Namespace) -> int:
             f"http={str(res.status_code):>4} latency={res.latency_ms:>7.1f}ms | {detail}"
         )
 
-    async with TencentRefClient(timeout=config.thresholds.quote_timeout_seconds) as ref_client:
+    import time as _time
+
+    timeout = config.thresholds.quote_timeout_seconds
+    async with (
+        TencentRefClient(timeout=min(timeout, 6.0)) as tc_client,
+        EastmoneyRefClient(timeout=min(timeout, 6.0)) as em_client,
+    ):
+        t0 = _time.perf_counter()
         try:
-            ref_quotes = await ref_client.fetch_for_markets(config.markets)
-            print(f"\nTencent Finance Benchmark: {len(ref_quotes)} symbols fetched")
-            for sym, q in ref_quotes.items():
+            tc_quotes = await tc_client.fetch_for_markets(config.markets)
+            tc_ms = (_time.perf_counter() - t0) * 1000.0
+            print(f"\nTencent Finance Benchmark: {len(tc_quotes)} symbols fetched ({tc_ms:.1f}ms)")
+            for sym, q in tc_quotes.items():
                 print(
                     f"  [OK  ] {q.market.value} {sym:10} price={q.price} open={q.open} as_of={q.as_of}"
                 )
         except Exception as exc:
             print(f"\nTencent Finance Benchmark: FAIL ({exc})")
+
+        t1 = _time.perf_counter()
+        try:
+            em_quotes = await em_client.fetch_for_markets(config.markets)
+            em_ms = (_time.perf_counter() - t1) * 1000.0
+            print(f"\nEastmoney Push2 Benchmark: {len(em_quotes)} symbols fetched ({em_ms:.1f}ms)")
+            for sym, q in em_quotes.items():
+                print(
+                    f"  [OK  ] {q.market.value} {sym:10} price={q.price} open={q.open} as_of={q.as_of}"
+                )
+        except Exception as exc:
+            print(f"\nEastmoney Push2 Benchmark: FAIL ({exc})")
+
+    async with CompositeRefClient(timeout=min(timeout, 6.0)) as comp_client:
+        try:
+            merged_quotes = await comp_client.fetch_for_markets(config.markets)
+            print(f"\nComposite Consensus Benchmark: {len(merged_quotes)} symbols merged")
+            for sym, q in merged_quotes.items():
+                print(
+                    f"  [SYNC] {q.market.value} {sym:10} source={q.source:18} price={q.price} peers={len(q.peers)} as_of={q.as_of}"
+                )
+        except Exception as exc:
+            print(f"\nComposite Consensus Benchmark: FAIL ({exc})")
     return 0
 
 
@@ -230,7 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exit non-zero if overall status is degraded or failed",
     )
 
-    sub.add_parser("probe-live", help="Diagnose live data.artifin.ai endpoints and Tencent benchmark")
+    sub.add_parser("probe-live", help="Diagnose live data.artifin.ai endpoints and dual external benchmarks")
 
     feishu_p = sub.add_parser("test-feishu", help="Send or preview a Feishu interactive alert card")
     feishu_p.add_argument("--dry-run", action="store_true", help="Print card payload without sending")

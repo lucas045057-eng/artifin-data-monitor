@@ -15,6 +15,7 @@ from artifin_monitor.models import (
     QuoteCheckItem,
     QuoteSnapshotRaw,
     ReferenceQuote,
+    ReferenceQuotePeer,
     SymbolConfig,
     ThresholdConfig,
 )
@@ -207,13 +208,28 @@ def evaluate_quote_sample(
         and abs(quote.price - quote.prev_close) < 1e-6
     )
 
+    peers: list[ReferenceQuotePeer] = []
+    if ref_quote is not None:
+        peers = (
+            list(ref_quote.peers)
+            if ref_quote.peers
+            else [
+                ReferenceQuotePeer(
+                    source=ref_quote.source,
+                    price=ref_quote.price,
+                    prev_close=ref_quote.prev_close,
+                    open=ref_quote.open,
+                    as_of=ref_quote.as_of,
+                )
+            ]
+        )
+
     as_of_dt = _parse_iso_timestamp(quote.as_of, _MARKET_TZ[market])
-    ref_as_of_dt = _parse_iso_timestamp(ref_quote.as_of, _MARKET_TZ[market]) if ref_quote else None
-    ref_behind_seconds = (
-        (as_of_dt - ref_as_of_dt).total_seconds()
-        if (as_of_dt is not None and ref_as_of_dt is not None)
-        else None
-    )
+    peer_dts: list[tuple[ReferenceQuotePeer, datetime]] = []
+    for peer in peers:
+        p_dt = _parse_iso_timestamp(peer.as_of, _MARKET_TZ[market])
+        if p_dt is not None:
+            peer_dts.append((peer, p_dt))
 
     if is_active_session and not is_pre_open_no_trade and not is_suspended:
         quote_type_norm = (quote.quote_type or "").strip().lower()
@@ -261,13 +277,12 @@ def evaluate_quote_sample(
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(f"在 {time_slot} 交易时段开盘价缺失或非正数")
 
-        if (
-            not is_pre_open
-            and ref_behind_seconds is not None
-            and ref_behind_seconds < -thresholds.quote_stale_seconds
-        ):
-            status = escalate_status(status, ProbeStatus.DEGRADED)
-            issues.append(f"相对外部基准滞后 {int(-ref_behind_seconds)} 秒")
+        if not is_pre_open and as_of_dt is not None and peer_dts:
+            behind_seconds = [(as_of_dt - p_dt).total_seconds() for _, p_dt in peer_dts]
+            max_behind = max(behind_seconds)
+            if max_behind < -thresholds.quote_stale_seconds:
+                status = escalate_status(status, ProbeStatus.DEGRADED)
+                issues.append(f"相对外部基准滞后 {int(-max_behind)} 秒")
 
     if (
         price_valid
@@ -278,63 +293,99 @@ def evaluate_quote_sample(
     ):
         move_pct = abs((quote.price - quote.prev_close) / quote.prev_close) * 100.0
         if move_pct > 50.0:
-            ref_confirms_extreme = bool(
-                ref_quote
-                and _is_finite_num(ref_quote.price)
-                and _is_finite_num(ref_quote.prev_close)
-                and ref_quote.price is not None
-                and ref_quote.prev_close is not None
-                and ref_quote.prev_close > 0
-                and abs((ref_quote.price - ref_quote.prev_close) / ref_quote.prev_close) * 100.0 > 30.0
+            ref_confirms_extreme = any(
+                _is_finite_num(p.price)
+                and _is_finite_num(p.prev_close)
+                and p.price is not None
+                and p.prev_close is not None
+                and p.prev_close > 0
+                and abs((p.price - p.prev_close) / p.prev_close) * 100.0 > 30.0
+                for p in peers
             )
             if not ref_confirms_extreme:
                 status = escalate_status(status, ProbeStatus.FAILED)
                 issues.append(f"单日涨跌极端跳变 {move_pct:.1f}%（疑似单位错乱或未复权异常）")
 
-    benchmark_is_stale = ref_behind_seconds is not None and ref_behind_seconds > 120.0
-    price_diff_pct: float | None = None
-    if (
-        price_valid
-        and quote.price is not None
-        and ref_price is not None
-        and math.isfinite(ref_price)
-        and ref_price > 0
-    ):
-        price_diff_pct = _pct_diff(quote.price, ref_price)
-        if not is_pre_open_no_trade and not benchmark_is_stale:
-            abs_price_diff = abs(price_diff_pct)
-            if abs_price_diff > thresholds.price_diff_pct_limit * 2:
-                status = escalate_status(status, ProbeStatus.FAILED)
-                issues.append(
-                    f"与 {ref_source} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit * 2:.2f}%"
-                )
-            elif abs_price_diff > thresholds.price_diff_pct_limit:
-                status = escalate_status(status, ProbeStatus.DEGRADED)
-                issues.append(
-                    f"与 {ref_source} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit:.2f}%"
-                )
+    price_peers = [
+        p for p in peers if _is_finite_num(p.price) and p.price is not None and p.price > 0
+    ]
+    timely_price_peers: list[ReferenceQuotePeer] = []
+    for p in price_peers:
+        p_dt = _parse_iso_timestamp(p.as_of, _MARKET_TZ[market])
+        p_behind = (
+            (as_of_dt - p_dt).total_seconds()
+            if (as_of_dt is not None and p_dt is not None)
+            else None
+        )
+        if p_behind is None or p_behind <= 120.0:
+            timely_price_peers.append(p)
 
+    price_diff_pct: float | None = None
+    if price_valid and quote.price is not None and price_peers:
+        if timely_price_peers:
+            diffs = [
+                (p, _pct_diff(quote.price, p.price))
+                for p in timely_price_peers
+                if p.price is not None
+            ]
+            best_peer, price_diff_pct = min(diffs, key=lambda pair: abs(pair[1]))
+            ref_price = best_peer.price
+            if not is_pre_open_no_trade:
+                abs_price_diff = abs(price_diff_pct)
+                src_label = (
+                    f"双源基准({ref_source})"
+                    if len(diffs) >= 2
+                    else (best_peer.source or ref_source or "参考源")
+                )
+                if abs_price_diff > thresholds.price_diff_pct_limit * 2:
+                    status = escalate_status(status, ProbeStatus.FAILED)
+                    issues.append(
+                        f"与 {src_label} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit * 2:.2f}%"
+                    )
+                elif abs_price_diff > thresholds.price_diff_pct_limit:
+                    status = escalate_status(status, ProbeStatus.DEGRADED)
+                    issues.append(
+                        f"与 {src_label} 最新价偏差 {price_diff_pct:+.3f}% > {thresholds.price_diff_pct_limit:.2f}%"
+                    )
+        else:
+            # All external benchmarks are >120s behind Artifin; display diff without false alarming.
+            fallback_peer = price_peers[0]
+            if fallback_peer.price is not None:
+                price_diff_pct = _pct_diff(quote.price, fallback_peer.price)
+
+    open_peers = [
+        p for p in peers if _is_finite_num(p.open) and p.open is not None and p.open > 0
+    ]
     open_diff_pct: float | None = None
     if (
         _is_finite_num(quote.open)
         and quote.open is not None
         and quote.open > 0
-        and ref_open is not None
-        and math.isfinite(ref_open)
-        and ref_open > 0
+        and open_peers
     ):
-        open_diff_pct = _pct_diff(quote.open, ref_open)
+        open_diffs = [
+            (p, _pct_diff(quote.open, p.open))
+            for p in open_peers
+            if p.open is not None
+        ]
+        best_open_peer, open_diff_pct = min(open_diffs, key=lambda pair: abs(pair[1]))
+        ref_open = best_open_peer.open
         if not is_pre_open_no_trade:
             abs_open_diff = abs(open_diff_pct)
+            open_src_label = (
+                f"双源基准({ref_source})"
+                if len(open_diffs) >= 2
+                else (best_open_peer.source or ref_source or "参考源")
+            )
             if abs_open_diff > thresholds.open_diff_pct_limit * 2:
                 status = escalate_status(status, ProbeStatus.FAILED)
                 issues.append(
-                    f"与 {ref_source} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit * 2:.2f}%"
+                    f"与 {open_src_label} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit * 2:.2f}%"
                 )
             elif abs_open_diff > thresholds.open_diff_pct_limit:
                 status = escalate_status(status, ProbeStatus.DEGRADED)
                 issues.append(
-                    f"与 {ref_source} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit:.2f}%"
+                    f"与 {open_src_label} 开盘价偏差 {open_diff_pct:+.3f}% > {thresholds.open_diff_pct_limit:.2f}%"
                 )
 
     return QuoteCheckItem(
@@ -393,6 +444,15 @@ def evaluate_call_auction(
         status = escalate_status(status, ProbeStatus.FAILED)
         issues.append("缺失有效集合竞价参考价 (indicative_price)")
 
+    cutoff_note = ""
+    ev_dt = _parse_iso_timestamp(row.source_event_time, "Asia/Shanghai")
+    if ev_dt is not None:
+        local_ev = ev_dt.astimezone(ZoneInfo("Asia/Shanghai"))
+        if (local_ev.hour * 3600 + local_ev.minute * 60 + local_ev.second) < (9 * 3600 + 25 * 60):
+            cutoff_note = (
+                f"（末条快照 {local_ev.strftime('%H:%M:%S')} 早于 09:25:00 撮合定格，上游采集提前截止）"
+            )
+
     diff_vs_open_pct: float | None = None
     if indicative is not None and indicative > 0 and official_open is not None and official_open > 0:
         diff_vs_open_pct = _pct_diff(indicative, official_open)
@@ -401,13 +461,13 @@ def evaluate_call_auction(
             status = escalate_status(status, ProbeStatus.FAILED)
             issues.append(
                 f"竞价参考价与正式开盘价偏差 {diff_vs_open_pct:+.3f}% > "
-                f"{thresholds.call_auction_diff_pct_limit * 2:.2f}%"
+                f"{thresholds.call_auction_diff_pct_limit * 2:.2f}%{cutoff_note}"
             )
         elif abs_open_diff > thresholds.call_auction_diff_pct_limit:
             status = escalate_status(status, ProbeStatus.DEGRADED)
             issues.append(
                 f"竞价参考价与正式开盘价偏差 {diff_vs_open_pct:+.3f}% > "
-                f"{thresholds.call_auction_diff_pct_limit:.2f}%"
+                f"{thresholds.call_auction_diff_pct_limit:.2f}%{cutoff_note}"
             )
 
     diff_vs_ref_pct: float | None = None

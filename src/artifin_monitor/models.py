@@ -44,6 +44,7 @@ class SymbolConfig(BaseModel):
     name: str
     asset_class: AssetClass = AssetClass.EQUITY_PROFITABLE
     tencent_code: str | None = None
+    eastmoney_secid: str | None = None
 
 
 class TimeSlotConfig(BaseModel):
@@ -149,6 +150,14 @@ class DailyBarRaw(BaseModel):
     quality_reasons: list[str] = Field(default_factory=list)
 
 
+class ReferenceQuotePeer(BaseModel):
+    source: str
+    price: float | None = None
+    prev_close: float | None = None
+    open: float | None = None
+    as_of: str | None = None
+
+
 class ReferenceQuote(BaseModel):
     source: str
     symbol: str
@@ -162,6 +171,7 @@ class ReferenceQuote(BaseModel):
     pe: float | None = None
     as_of: str | None = None
     fetched_at: str
+    peers: list[ReferenceQuotePeer] = Field(default_factory=list)
 
 
 # Domain evaluation & dashboard API contract (shared with H5 frontend)
