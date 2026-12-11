@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchDashboard, runProbes } from "./api";
 import { AlertHistoryCard } from "./components/AlertHistoryCard";
 import { DailyMonitorCard } from "./components/DailyMonitorCard";
-import { DemoOverviewBanner } from "./components/DemoOverviewBanner";
+import { DemoOverviewBanner, type ViewTab } from "./components/DemoOverviewBanner";
 import { FeishuCardModal } from "./components/FeishuCardModal";
 import { HeaderBar } from "./components/HeaderBar";
 import { PlatformStatusCard } from "./components/PlatformStatusCard";
@@ -40,6 +40,7 @@ export function App() {
   const [isProbing, setIsProbing] = useState(false);
   const [probeNotice, setProbeNotice] = useState<string | null>(null);
   const [demoBannerDismissed, setDemoBannerDismissed] = useState(false);
+  const [activeTab, setActiveTab] = useState<ViewTab>("issues");
   const [modalPreview, setModalPreview] = useState<ModalPreviewState | null>(
     null
   );
@@ -162,94 +163,72 @@ export function App() {
       />
 
       <main className="main-container">
-        <section className="editorial-hero" aria-label="数据状态概览">
-          <h1 className="page-title">数据状态总览</h1>
-          <p className="page-subtitle">
-            覆盖行情接口稳定性、盘前竞价核对、过去 30 天日线完整性与收盘更新实时性。
-          </p>
-
-          <div className="hero-callout">
-            <div className="hero-callout-head">
-              <strong className="hero-callout-title">
-                三地市场，一套质量口径
-              </strong>
-              {snapshot && (
-                <div className="hero-callout-badges">
-                  <span
-                    className={`status-badge status-${overallStatus}`}
-                    aria-label={`全局状态 ${STATUS_LABEL[overallStatus]}`}
-                  >
-                    <span className={`status-dot dot-${overallStatus}`} />
-                    {STATUS_LABEL[overallStatus]}
-                  </span>
-                  <span
-                    className={`mode-badge mono ${isDemo ? "mode-demo" : "mode-live"}`}
-                  >
-                    {isDemo ? "DEMO" : "LIVE"}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            <div className="hero-callout-meta num">
-              <span
-                className={`pulse-dot dot-${snapshot ? overallStatus : "suspended"}`}
-                aria-hidden="true"
-              />
-              {snapshot ? (
-                <span>
-                  数据更新于 {formatTimeOnly(snapshot.generated_at)} ({formatLocalUtcOffset()})
-                  {" · "}
-                  <span
-                    className={`mono ${snapshot.healthz_ok ? "text-ok" : "text-failed"}`}
-                  >
-                    /healthz {snapshot.healthz_ok ? "OK" : "ERR"}
-                    {snapshot.healthz_latency_ms !== null
-                      ? ` ${formatLatency(snapshot.healthz_latency_ms)}`
-                      : ""}
-                  </span>
+        <div className="live-status-strip num" aria-label="数据状态概览">
+          <div className="live-status-left">
+            {snapshot ? (
+              <>
+                <span
+                  className={`status-badge status-${overallStatus}`}
+                  aria-label={`全局状态 ${STATUS_LABEL[overallStatus]}`}
+                >
+                  <span className={`status-dot dot-${overallStatus}`} />
+                  {STATUS_LABEL[overallStatus]}
                 </span>
-              ) : (
-                <span>正在同步监测快照...</span>
-              )}
-            </div>
+                <span
+                  className={`mode-badge mono ${isDemo ? "mode-demo" : "mode-live"}`}
+                >
+                  {isDemo ? "DEMO" : "LIVE"}
+                </span>
+                <span className="live-status-meta">
+                  更新 {formatTimeOnly(snapshot.generated_at)} ({formatLocalUtcOffset()})
+                </span>
+              </>
+            ) : (
+              <span className="live-status-meta">正在同步监测快照...</span>
+            )}
           </div>
+          {snapshot && (
+            <span
+              className={`live-healthz-pill mono ${
+                snapshot.healthz_ok ? "text-ok" : "text-failed"
+              }`}
+            >
+              /healthz {snapshot.healthz_ok ? "OK" : "ERR"}
+              {snapshot.healthz_latency_ms !== null
+                ? ` ${formatLatency(snapshot.healthz_latency_ms)}`
+                : ""}
+            </span>
+          )}
+        </div>
 
-          {showDemoBanner && snapshot && (
-            <div className="demo-banner" role="status">
-              <div className="demo-banner-body">
-                <div className="demo-banner-title">
-                  <span className="status-dot dot-degraded" />
-                  <span>当前处于演示模式 (DEMO)</span>
-                  <span className="demo-healthz-chip mono num">
-                    /healthz {snapshot.healthz_ok ? "OK" : "ERR"}
-                    {snapshot.healthz_latency_ms !== null
-                      ? ` ${formatLatency(snapshot.healthz_latency_ms)}`
-                      : ""}
-                  </span>
-                </div>
-                <p className="demo-banner-desc">
-                  {snapshot.mode_reason ||
-                    "未配置 ARTI_DATA_API_KEY，行情与日线指标为演示数据，/healthz 仍为真实实时探测。"}
-                </p>
+        {showDemoBanner && snapshot && (
+          <div className="demo-banner" role="status">
+            <div className="demo-banner-body">
+              <div className="demo-banner-title">
+                <span className="status-dot dot-degraded" />
+                <span>当前处于演示模式 (DEMO)</span>
               </div>
-              <button
-                type="button"
-                className="banner-dismiss"
-                onClick={() => setDemoBannerDismissed(true)}
-                aria-label="收起演示模式说明"
-              >
-                ×
-              </button>
+              <p className="demo-banner-desc">
+                {snapshot.mode_reason ||
+                  "未配置 ARTI_DATA_API_KEY，行情与日线指标为演示数据，/healthz 仍为真实实时探测。"}
+              </p>
             </div>
-          )}
+            <button
+              type="button"
+              className="banner-dismiss"
+              onClick={() => setDemoBannerDismissed(true)}
+              aria-label="收起演示模式说明"
+            >
+              ×
+            </button>
+          </div>
+        )}
 
-          {probeNotice && (
-            <div className="probe-notice" role="status">
-              {probeNotice}
-            </div>
-          )}
-        </section>
+        {probeNotice && (
+          <div className="probe-notice" role="status">
+            {probeNotice}
+          </div>
+        )}
 
         {loadState.kind === "ready" && loadState.refreshError && (
           <div className="error-strip" role="alert">
@@ -298,80 +277,90 @@ export function App() {
             <DemoOverviewBanner
               snapshot={loadState.snapshot}
               selectedMarket={selectedMarket}
+              activeTab={activeTab}
+              onSelectTab={setActiveTab}
               onPreviewCard={(title, payload) =>
                 setModalPreview({ title, payload })
               }
             />
 
-            <div id="section-quote" className="editorial-section">
-              <div className="section-heading">
-                <h2 className="section-heading-title">
-                  01 · 行情接口观测（稳定性 · 盘前竞价 · 分时段）
-                </h2>
-                <p className="section-heading-desc">
-                  对照外部腾讯财经核对盘前竞价与盘中最新价偏差，识别静默降级与超时。
-                </p>
+            {(activeTab === "quote" || activeTab === "all") && (
+              <div id="section-quote" className="editorial-section">
+                <div className="section-heading">
+                  <h2 className="section-heading-title">
+                    01 · 行情接口观测（稳定性 · 盘前竞价 · 分时段）
+                  </h2>
+                  <p className="section-heading-desc">
+                    对照外部腾讯财经核对盘前竞价与盘中最新价偏差，识别静默降级与超时。
+                  </p>
+                </div>
+                <QuoteMonitorCard
+                  slots={loadState.snapshot.quote_slots}
+                  checks={loadState.snapshot.quote_checks}
+                  callAuctions={loadState.snapshot.call_auction_checks}
+                  selectedMarket={selectedMarket}
+                />
               </div>
-              <QuoteMonitorCard
-                slots={loadState.snapshot.quote_slots}
-                checks={loadState.snapshot.quote_checks}
-                callAuctions={loadState.snapshot.call_auction_checks}
-                selectedMarket={selectedMarket}
-              />
-            </div>
+            )}
 
-            <div id="section-daily-comp" className="editorial-section">
-              <div className="section-heading">
-                <h2 className="section-heading-title">
-                  02 · 日线行情监测（30 天完整性 · 收盘更新时间）
-                </h2>
-                <p className="section-heading-desc">
-                  核查近 30 个交易日开盘/收盘/PE 缺失，以及收盘后 T1/T2 落库耗时。
-                </p>
+            {(activeTab === "daily" || activeTab === "all") && (
+              <div id="section-daily-comp" className="editorial-section">
+                <div className="section-heading">
+                  <h2 className="section-heading-title">
+                    02 · 日线行情监测（30 天完整性 · 收盘更新时间）
+                  </h2>
+                  <p className="section-heading-desc">
+                    核查近 30 个交易日开盘/收盘/PE 缺失，以及收盘后 T1/T2 落库耗时。
+                  </p>
+                </div>
+                <DailyMonitorCard
+                  completeness={loadState.snapshot.daily_completeness}
+                  timeliness={loadState.snapshot.daily_timeliness}
+                  selectedMarket={selectedMarket}
+                />
               </div>
-              <DailyMonitorCard
-                completeness={loadState.snapshot.daily_completeness}
-                timeliness={loadState.snapshot.daily_timeliness}
-                selectedMarket={selectedMarket}
-              />
-            </div>
+            )}
 
-            <div id="section-alerts" className="editorial-section">
-              <div className="section-heading">
-                <h2 className="section-heading-title">
-                  03 · 飞书异常告警与推送记录
-                </h2>
-                <p className="section-heading-desc">
-                  后台按交易时段自动触发巡检并推送飞书交互卡片，支持本地预览与一键验证。
-                </p>
+            {(activeTab === "alerts" || activeTab === "all") && (
+              <div id="section-alerts" className="editorial-section">
+                <div className="section-heading">
+                  <h2 className="section-heading-title">
+                    03 · 飞书异常告警与推送记录
+                  </h2>
+                  <p className="section-heading-desc">
+                    后台按交易时段自动触发巡检并推送飞书交互卡片，支持本地预览与一键验证。
+                  </p>
+                </div>
+                <AlertHistoryCard
+                  alerts={loadState.snapshot.alerts}
+                  activeAlerts={loadState.snapshot.summary.active_alerts}
+                  feishuConfigured={loadState.snapshot.feishu_configured}
+                  onPreviewCard={(title, payload) =>
+                    setModalPreview({ title, payload })
+                  }
+                />
               </div>
-              <AlertHistoryCard
-                alerts={loadState.snapshot.alerts}
-                activeAlerts={loadState.snapshot.summary.active_alerts}
-                feishuConfigured={loadState.snapshot.feishu_configured}
-                onPreviewCard={(title, payload) =>
-                  setModalPreview({ title, payload })
-                }
-              />
-            </div>
+            )}
 
-            <div id="section-platform" className="editorial-section">
-              <div className="section-heading">
-                <h2 className="section-heading-title">
-                  04 · 平台健康与底层数据集状态
-                </h2>
-                <p className="section-heading-desc">
-                  实时 /healthz 探针与后台 40+ 数据表同步状态（默认优先展示异常表）。
-                </p>
+            {(activeTab === "platform" || activeTab === "all") && (
+              <div id="section-platform" className="editorial-section">
+                <div className="section-heading">
+                  <h2 className="section-heading-title">
+                    04 · 平台健康与底层数据集状态
+                  </h2>
+                  <p className="section-heading-desc">
+                    实时 /healthz 探针与后台 40+ 数据表同步状态（默认优先展示异常表）。
+                  </p>
+                </div>
+                <PlatformStatusCard
+                  healthzOk={loadState.snapshot.healthz_ok}
+                  healthzLatencyMs={loadState.snapshot.healthz_latency_ms}
+                  healthzCheckedAt={loadState.snapshot.healthz_checked_at}
+                  feishuConfigured={loadState.snapshot.feishu_configured}
+                  datasets={loadState.snapshot.platform_datasets}
+                />
               </div>
-              <PlatformStatusCard
-                healthzOk={loadState.snapshot.healthz_ok}
-                healthzLatencyMs={loadState.snapshot.healthz_latency_ms}
-                healthzCheckedAt={loadState.snapshot.healthz_checked_at}
-                feishuConfigured={loadState.snapshot.feishu_configured}
-                datasets={loadState.snapshot.platform_datasets}
-              />
-            </div>
+            )}
           </div>
         )}
       </main>

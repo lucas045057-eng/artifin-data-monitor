@@ -124,6 +124,12 @@ export function HeaderBar({
               <span className="brand-wordmark">ARTi</span>
               <span className="brand-divider" aria-hidden="true" />
               <span className="brand-sub">DATA</span>
+              {snapshot && (
+                <span
+                  className={`status-dot dot-${overallStatus} mobile-header-dot`}
+                  title={`整体状态：${STATUS_LABEL[overallStatus]}`}
+                />
+              )}
             </div>
 
             <nav

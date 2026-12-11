@@ -178,3 +178,171 @@ export function diffSeverity(diffPct: number | null, limitPct: number): "ok" | "
   if (abs > limitPct) return "degraded";
   return "ok";
 }
+
+export interface IssueTag {
+  label: string;
+  tone: "failed" | "degraded";
+}
+
+function formatStaleDurationFromSeconds(seconds: number): string {
+  const mins = Math.round(seconds / 60);
+  if (mins >= 24 * 60) {
+    return `${(mins / (24 * 60)).toFixed(1)} 天`;
+  }
+  if (mins >= 60) {
+    return `${(mins / 60).toFixed(1)} 小时`;
+  }
+  return `${mins} 分钟`;
+}
+
+export function formatDurationHours(hours: number): string {
+  if (!Number.isFinite(hours)) return "--";
+  if (hours >= 48) {
+    return `${(hours / 24).toFixed(1)} 天`;
+  }
+  return `${hours.toFixed(1)} 小时`;
+}
+
+export function summarizeIssues(issues: string[]): {
+  tags: IssueTag[];
+  primary: string;
+} {
+  const tags: IssueTag[] = [];
+  const seen = new Set<string>();
+  const hasAsOfStale = issues.some((msg) => msg.includes("行情时间戳过旧"));
+
+  const pushTag = (label: string, tone: "failed" | "degraded") => {
+    if (seen.has(label)) return;
+    seen.add(label);
+    tags.push({ label, tone });
+  };
+
+  for (const raw of issues) {
+    const msg = raw.trim();
+    if (!msg) continue;
+
+    if (msg.includes("quote_type=eod")) {
+      pushTag("回退收盘价(EOD)", "degraded");
+      continue;
+    }
+    if (msg.includes("quote_type=delayed")) {
+      pushTag("静默降级(延时)", "degraded");
+      continue;
+    }
+    if (msg.startsWith("已触发兜底回退")) {
+      if (msg.includes("NO_TRADE_YET")) {
+        pushTag("兜底: 尚未成交", "degraded");
+      } else {
+        const reason = msg.split("：")[1]?.trim() ?? "";
+        const shortReason =
+          reason.length > 16 ? `${reason.slice(0, 15)}…` : reason;
+        pushTag(shortReason ? `兜底: ${shortReason}` : "已触发兜底回退", "degraded");
+      }
+      continue;
+    }
+    const priceDiffMatch = /最新价偏差\s*([+-]?[\d.]+%)(?:\s*>\s*([\d.]+)%)?/.exec(msg);
+    if (priceDiffMatch) {
+      const pctStr = priceDiffMatch[1] ?? "";
+      const limitStr = priceDiffMatch[2];
+      const absVal = Math.abs(Number.parseFloat(pctStr));
+      const limitVal = limitStr ? Number.parseFloat(limitStr) : 0.15;
+      const tone: "failed" | "degraded" =
+        limitVal >= 0.25 || absVal > 0.3 ? "failed" : "degraded";
+      pushTag(`现价偏差 ${pctStr}`, tone);
+      continue;
+    }
+    const openDiffMatch = /开盘价偏差\s*([+-]?[\d.]+%)(?:\s*>\s*([\d.]+)%)?/.exec(msg);
+    if (openDiffMatch) {
+      const pctStr = openDiffMatch[1] ?? "";
+      const limitStr = openDiffMatch[2];
+      const absVal = Math.abs(Number.parseFloat(pctStr));
+      const limitVal = limitStr ? Number.parseFloat(limitStr) : 0.1;
+      const tone: "failed" | "degraded" =
+        limitVal >= 0.18 || absVal > 0.2 ? "failed" : "degraded";
+      pushTag(`开盘偏差 ${pctStr}`, tone);
+      continue;
+    }
+    const staleSecMatch = /行情时间戳过旧：as_of 已滞后\s*(\d+)\s*秒/.exec(msg);
+    if (staleSecMatch) {
+      const sec = Number.parseInt(staleSecMatch[1] ?? "0", 10);
+      pushTag(`数据滞后 ${formatStaleDurationFromSeconds(sec)}`, "degraded");
+      continue;
+    }
+    if (msg.startsWith("行情延迟")) {
+      if (hasAsOfStale) continue;
+      pushTag(msg, "degraded");
+      continue;
+    }
+    const latencyMatch = /请求延迟偏慢：(\d+)ms/.exec(msg);
+    if (latencyMatch) {
+      pushTag(`响应慢 ${latencyMatch[1]}ms`, "degraded");
+      continue;
+    }
+    if (msg.includes("开盘价缺失或非正数")) {
+      pushTag("开盘价缺失", "failed");
+      continue;
+    }
+    if (msg.includes("最新价缺失或非正数")) {
+      pushTag("最新价缺失", "failed");
+      continue;
+    }
+    if (/缺失.*集合竞价数据/.test(msg)) {
+      pushTag("缺失当日竞价", "failed");
+      continue;
+    }
+    const peMissingMatch = /有\s*(\d+)\s*个交易日缺失\s*PE（完整率\s*([\d.]+)%）/.exec(msg);
+    if (peMissingMatch) {
+      const days = peMissingMatch[1] ?? "";
+      const pctNum = Number.parseFloat(peMissingMatch[2] ?? "0");
+      pushTag(
+        `缺PE ${days}天 (${peMissingMatch[2]}%)`,
+        pctNum < 80 ? "failed" : "degraded"
+      );
+      continue;
+    }
+    const barMissingMatch = /缺失\s*(\d+)\s*个交易日日线/.exec(msg);
+    if (barMissingMatch) {
+      pushTag(`缺日线 ${barMissingMatch[1]}天`, "failed");
+      continue;
+    }
+    const ohlcBadMatch = /有\s*(\d+)\s*个交易日\s*OHLC\s*不完整/.exec(msg);
+    if (ohlcBadMatch) {
+      pushTag(`OHLC残缺 ${ohlcBadMatch[1]}天`, "failed");
+      continue;
+    }
+    const qualityFlagMatch = /有\s*(\d+)\s*个交易日存在质量标记异常/.exec(msg);
+    if (qualityFlagMatch) {
+      pushTag(`质量异常 ${qualityFlagMatch[1]}天`, "degraded");
+      continue;
+    }
+    const t2SevereMatch = /终版严重超时：([\d.]+)\s*分钟/.exec(msg);
+    if (t2SevereMatch) {
+      pushTag(`T2严重超时 ${t2SevereMatch[1]}m`, "failed");
+      continue;
+    }
+    const t2WarnMatch = /终版落地超时：([\d.]+)\s*分钟/.exec(msg);
+    if (t2WarnMatch) {
+      pushTag(`T2超时 ${t2WarnMatch[1]}m`, "degraded");
+      continue;
+    }
+    const dsStaleMatch = /数据陈旧\s*([\d.]+)h/.exec(msg);
+    if (dsStaleMatch) {
+      const hrs = Number.parseFloat(dsStaleMatch[1] ?? "0");
+      pushTag(`陈旧 ${formatDurationHours(hrs)}`, "degraded");
+      continue;
+    }
+
+    const fallback = msg.length > 24 ? `${msg.slice(0, 23)}…` : msg;
+    const looksSevere =
+      msg.includes("失败") || msg.includes("缺失") || msg.includes("异常");
+    pushTag(fallback, looksSevere ? "failed" : "degraded");
+  }
+
+  return {
+    tags,
+    primary: tags
+      .slice(0, 2)
+      .map((t) => t.label)
+      .join(" · "),
+  };
+}

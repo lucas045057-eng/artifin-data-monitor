@@ -11,6 +11,7 @@ import {
   formatVolume,
   quoteTypeLabel,
   quoteTypeTone,
+  summarizeIssues,
 } from "../format";
 import type {
   CallAuctionCheckItem,
@@ -153,8 +154,15 @@ export function QuoteMonitorCard({
                       </div>
 
                       {row.issues.length > 0 && (
-                        <div className={`inline-error-box inline-error-${row.status}`}>
-                          {row.issues.join("；")}
+                        <div className="issue-tag-pills">
+                          {summarizeIssues(row.issues).tags.map((tag, idx) => (
+                            <span
+                              key={idx}
+                              className={`issue-pill issue-pill-${tag.tone}`}
+                            >
+                              {tag.label}
+                            </span>
+                          ))}
                         </div>
                       )}
                     </article>
@@ -351,8 +359,17 @@ export function QuoteMonitorCard({
                             )}
                           </div>
                           {item.issues.length > 0 && (
-                            <div className={`inline-error-box inline-error-${item.status}`}>
-                              {item.issues.join("；")}
+                            <div className="issue-tag-pills">
+                              {summarizeIssues(item.issues).tags.map(
+                                (tag, idx) => (
+                                  <span
+                                    key={idx}
+                                    className={`issue-pill issue-pill-${tag.tone}`}
+                                  >
+                                    {tag.label}
+                                  </span>
+                                )
+                              )}
                             </div>
                           )}
                         </div>

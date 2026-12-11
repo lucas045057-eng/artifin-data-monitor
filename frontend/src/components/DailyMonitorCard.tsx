@@ -9,6 +9,7 @@ import {
   formatMinutesCompact,
   formatPct,
   formatTimeOnly,
+  summarizeIssues,
 } from "../format";
 import type {
   DailyDayCell,
@@ -408,9 +409,15 @@ export function DailyMonitorCard({
                     </div>
 
                     {sym.issues.length > 0 && (
-                      <div className={`inline-error-box inline-error-${sym.status}`}>
-                        <strong>异常诊断：</strong>
-                        {sym.issues.join("；")}
+                      <div className="issue-tag-pills">
+                        {summarizeIssues(sym.issues).tags.map((tag, idx) => (
+                          <span
+                            key={idx}
+                            className={`issue-pill issue-pill-${tag.tone}`}
+                          >
+                            {tag.label}
+                          </span>
+                        ))}
                       </div>
                     )}
 
