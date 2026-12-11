@@ -59,7 +59,7 @@ export function AlertHistoryCard({
           </h3>
           <p className="panel-subtitle">
             {feishuConfigured
-              ? "异常触发后自动推送飞书交互卡片，支持随时验证通道"
+              ? "云端 GitHub Actions 按交易时段自动巡检并推送飞书，不打开看板也会自动通知"
               : "未配置 Webhook 时支持预览飞书告警卡片（Dry-Run）"}
           </p>
         </div>

@@ -15,6 +15,7 @@ import {
 import type {
   CallAuctionCheckItem,
   MarketFilter,
+  ProbeStatus,
   QuoteCheckItem,
   TimeSlotSummary,
 } from "../types";
@@ -26,6 +27,12 @@ interface QuoteMonitorCardProps {
   selectedMarket: MarketFilter;
 }
 
+function statusOrder(status: ProbeStatus): number {
+  if (status === "failed") return 0;
+  if (status === "degraded") return 1;
+  return 2;
+}
+
 export function QuoteMonitorCard({
   slots,
   checks,
@@ -33,12 +40,24 @@ export function QuoteMonitorCard({
   selectedMarket,
 }: QuoteMonitorCardProps) {
   const [onlyIssues, setOnlyIssues] = useState(false);
+  const [showAllSlots, setShowAllSlots] = useState(false);
 
   const issueCount = checks.filter((item) => item.status !== "ok").length;
+  const sortedChecks = [...checks].sort(
+    (a, b) => statusOrder(a.status) - statusOrder(b.status)
+  );
   const visibleChecks = onlyIssues
-    ? checks.filter((item) => item.status !== "ok")
-    : checks;
+    ? sortedChecks.filter((item) => item.status !== "ok")
+    : sortedChecks;
   const showMarketBadge = selectedMarket === "ALL";
+
+  const sortedSlots = [...slots].sort(
+    (a, b) => statusOrder(a.status) - statusOrder(b.status)
+  );
+  const visibleSlots =
+    showAllSlots || sortedSlots.length <= 6
+      ? sortedSlots
+      : sortedSlots.slice(0, 6);
 
   return (
     <section className="panel" aria-labelledby="quote-section-title">
@@ -66,61 +85,168 @@ export function QuoteMonitorCard({
       </div>
 
       <div className="panel-body">
-        {slots.length > 0 && (
-          <div className="subsection">
-            <div className="subsection-title">交易时段健康度</div>
-            <div className="slot-grid">
-              {slots.map((slot) => (
-                <div
-                  key={`${slot.market}-${slot.slot_id}`}
-                  className={`slot-card slot-border-${slot.status}`}
-                >
-                  <div className="slot-top">
-                    <div className="slot-name-group">
-                      <span className={`status-dot dot-${slot.status}`} />
-                      <span className="slot-label">{slot.label}</span>
-                      {showMarketBadge && (
-                        <span className="market-chip">
-                          {MARKET_LABEL[slot.market]}
-                        </span>
-                      )}
-                    </div>
-                    <span className={`status-text text-${slot.status}`}>
-                      {STATUS_LABEL[slot.status]}
-                    </span>
-                  </div>
-                  <div className="slot-window mono num">{slot.window}</div>
-                  <div className="slot-metrics num">
-                    <div>
-                      <span className="metric-key">可用率</span>
-                      <strong className="metric-val">
-                        {formatPct(slot.availability_pct)}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="metric-key">P95</span>
-                      <strong className="metric-val">
-                        {formatLatency(slot.p95_latency_ms)}
-                      </strong>
-                    </div>
-                    <div>
-                      <span className="metric-key">降级</span>
-                      <strong
-                        className={`metric-val ${slot.degraded_count > 0 ? "text-degraded" : ""}`}
-                      >
-                        {slot.degraded_count}
-                      </strong>
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
+        <div id="section-auction" className="subsection">
+          <div className="subsection-title">
+            A股盘前集合竞价准确性
+            <span className="count-badge mono num">{callAuctions.length}</span>
           </div>
-        )}
+          {callAuctions.length === 0 ? (
+            <div className="empty-box">
+              当前处于非集合竞价日或所选市场无竞价记录（每个交易日 09:25 CST 后自动采集）。
+            </div>
+          ) : (
+            <>
+              <div className="mobile-card-list">
+                {callAuctions.map((row) => {
+                  const openDiffTone = diffSeverity(row.diff_vs_open_pct, 0.1);
+                  const refDiffTone = diffSeverity(row.diff_vs_ref_pct, 0.1);
+                  return (
+                    <article
+                      key={`${row.trade_date}-${row.symbol}`}
+                      className={`item-card item-border-${row.status}`}
+                    >
+                      <div className="item-head">
+                        <div className="symbol-block">
+                          <div className="symbol-line">
+                            <span className={`status-dot dot-${row.status}`} />
+                            <span className="symbol-name">{row.name}</span>
+                          </div>
+                          <div className="symbol-code mono num">
+                            {row.symbol} · {row.trade_date}
+                          </div>
+                        </div>
+                        <span className={`status-badge status-${row.status}`}>
+                          {STATUS_LABEL[row.status]}
+                        </span>
+                      </div>
+
+                      <div className="auction-metrics num">
+                        <div>
+                          <span className="metric-key">参考竞价</span>
+                          <strong>{formatPrice(row.indicative_price)}</strong>
+                        </div>
+                        <div>
+                          <span className="metric-key">正式开盘</span>
+                          <strong>{formatPrice(row.official_open)}</strong>
+                        </div>
+                        <div>
+                          <span className="metric-key">外部参考</span>
+                          <strong>{formatPrice(row.ref_open)}</strong>
+                        </div>
+                      </div>
+
+                      <div className="auction-sub-row num">
+                        <span className={`diff-pill diff-${openDiffTone}`}>
+                          vs 开盘 {formatSignedPct(row.diff_vs_open_pct)}
+                        </span>
+                        <span className={`diff-pill diff-${refDiffTone}`}>
+                          vs 参考 {formatSignedPct(row.diff_vs_ref_pct)}
+                        </span>
+                        <span className="meta-time">
+                          撮合量 {formatVolume(row.matched_volume)}
+                        </span>
+                        {row.source_event_time && (
+                          <span className="meta-time mono">
+                            时间 {formatTimeOnly(row.source_event_time)}
+                          </span>
+                        )}
+                      </div>
+
+                      {row.issues.length > 0 && (
+                        <div className={`inline-error-box inline-error-${row.status}`}>
+                          {row.issues.join("；")}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+
+              <div className="desktop-table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>标的 / 交易日</th>
+                      <th>状态</th>
+                      <th className="col-num">集合竞价价</th>
+                      <th className="col-num">正式开盘</th>
+                      <th className="col-num">参考开盘</th>
+                      <th className="col-num">偏差 (开盘 / 参考)</th>
+                      <th className="col-num">撮合量</th>
+                      <th className="col-num">源事件时间</th>
+                      <th>异常说明</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {callAuctions.map((row) => {
+                      const openDiffTone = diffSeverity(
+                        row.diff_vs_open_pct,
+                        0.1
+                      );
+                      const refDiffTone = diffSeverity(
+                        row.diff_vs_ref_pct,
+                        0.1
+                      );
+                      return (
+                        <tr key={`${row.trade_date}-${row.symbol}`}>
+                          <td>
+                            <div className="symbol-name">{row.name}</div>
+                            <div className="symbol-code mono num">
+                              {row.symbol} · {row.trade_date}
+                            </div>
+                          </td>
+                          <td>
+                            <span className={`status-badge status-${row.status}`}>
+                              {STATUS_LABEL[row.status]}
+                            </span>
+                          </td>
+                          <td className="col-num num">
+                            {formatPrice(row.indicative_price)}
+                          </td>
+                          <td className="col-num num">
+                            {formatPrice(row.official_open)}
+                          </td>
+                          <td className="col-num num">
+                            {formatPrice(row.ref_open)}
+                          </td>
+                          <td className="col-num num">
+                            <div className="diff-stack">
+                              <span className={`diff-pill diff-${openDiffTone}`}>
+                                {formatSignedPct(row.diff_vs_open_pct)}
+                              </span>
+                              <span className={`diff-pill diff-${refDiffTone}`}>
+                                {formatSignedPct(row.diff_vs_ref_pct)}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="col-num num">
+                            {formatVolume(row.matched_volume)}
+                          </td>
+                          <td className="col-num mono num">
+                            {formatTimeOnly(row.source_event_time)}
+                          </td>
+                          <td>
+                            {row.issues.length > 0 ? (
+                              <div className={`inline-error-box inline-error-${row.status}`}>
+                                {row.issues.join("；")}
+                              </div>
+                            ) : (
+                              <span className="table-sub">正常</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
 
         <div className="subsection">
           <div className="subsection-title">
-            行情准确性核对
+            行情准确性核对（异常标的置顶）
             <span className="count-badge mono num">{visibleChecks.length}</span>
           </div>
 
@@ -225,12 +351,8 @@ export function QuoteMonitorCard({
                             )}
                           </div>
                           {item.issues.length > 0 && (
-                            <div className="issue-tag-row">
-                              {item.issues.map((issue, idx) => (
-                                <span key={idx} className="issue-chip">
-                                  {issue}
-                                </span>
-                              ))}
+                            <div className={`inline-error-box inline-error-${item.status}`}>
+                              {item.issues.join("；")}
                             </div>
                           )}
                         </div>
@@ -339,22 +461,22 @@ export function QuoteMonitorCard({
                             )}
                           </td>
                           <td>
-                            <div className="issue-tag-row">
-                              {item.fallback_reason && (
-                                <span className="tag tag-degraded">
-                                  回退: {item.fallback_reason}
-                                </span>
-                              )}
-                              {item.issues.map((issue, idx) => (
-                                <span key={idx} className="issue-chip">
-                                  {issue}
-                                </span>
-                              ))}
-                              {!item.fallback_reason &&
-                                item.issues.length === 0 && (
-                                  <span className="table-sub">正常</span>
+                            {item.fallback_reason || item.issues.length > 0 ? (
+                              <div className="issue-tag-row">
+                                {item.fallback_reason && (
+                                  <span className="tag tag-degraded">
+                                    回退: {item.fallback_reason}
+                                  </span>
                                 )}
-                            </div>
+                                {item.issues.length > 0 && (
+                                  <div className={`inline-error-box inline-error-${item.status}`}>
+                                    {item.issues.join("；")}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="table-sub">正常</span>
+                            )}
                           </td>
                         </tr>
                       );
@@ -366,163 +488,68 @@ export function QuoteMonitorCard({
           )}
         </div>
 
-        {callAuctions.length > 0 && (
+        {slots.length > 0 && (
           <div className="subsection">
-            <div className="subsection-title">
-              A股集合竞价准确性
-              <span className="count-badge mono num">
-                {callAuctions.length}
-              </span>
+            <div className="subsection-title-row">
+              <div className="subsection-title">
+                不同交易时段健康度
+                <span className="count-badge mono num">{slots.length}</span>
+              </div>
+              {slots.length > 6 && (
+                <button
+                  type="button"
+                  className="btn btn-ghost-sm"
+                  onClick={() => setShowAllSlots((prev) => !prev)}
+                >
+                  {showAllSlots ? "收起时段" : `展开全部 ${slots.length} 个时段`}
+                </button>
+              )}
             </div>
-
-            <div className="mobile-card-list">
-              {callAuctions.map((row) => {
-                const openDiffTone = diffSeverity(row.diff_vs_open_pct, 0.1);
-                const refDiffTone = diffSeverity(row.diff_vs_ref_pct, 0.1);
-                return (
-                  <article
-                    key={`${row.trade_date}-${row.symbol}`}
-                    className={`item-card item-border-${row.status}`}
-                  >
-                    <div className="item-head">
-                      <div className="symbol-block">
-                        <div className="symbol-line">
-                          <span className={`status-dot dot-${row.status}`} />
-                          <span className="symbol-name">{row.name}</span>
-                        </div>
-                        <div className="symbol-code mono num">
-                          {row.symbol} · {row.trade_date}
-                        </div>
-                      </div>
-                      <span className={`status-badge status-${row.status}`}>
-                        {STATUS_LABEL[row.status]}
-                      </span>
-                    </div>
-
-                    <div className="auction-metrics num">
-                      <div>
-                        <span className="metric-key">参考竞价</span>
-                        <strong>{formatPrice(row.indicative_price)}</strong>
-                      </div>
-                      <div>
-                        <span className="metric-key">正式开盘</span>
-                        <strong>{formatPrice(row.official_open)}</strong>
-                      </div>
-                      <div>
-                        <span className="metric-key">外部参考</span>
-                        <strong>{formatPrice(row.ref_open)}</strong>
-                      </div>
-                    </div>
-
-                    <div className="auction-sub-row num">
-                      <span className={`diff-pill diff-${openDiffTone}`}>
-                        vs 开盘 {formatSignedPct(row.diff_vs_open_pct)}
-                      </span>
-                      <span className={`diff-pill diff-${refDiffTone}`}>
-                        vs 参考 {formatSignedPct(row.diff_vs_ref_pct)}
-                      </span>
-                      <span className="meta-time">
-                        撮合量 {formatVolume(row.matched_volume)}
-                      </span>
-                      {row.source_event_time && (
-                        <span className="meta-time mono">
-                          时间 {formatTimeOnly(row.source_event_time)}
+            <div className="slot-grid">
+              {visibleSlots.map((slot) => (
+                <div
+                  key={`${slot.market}-${slot.slot_id}`}
+                  className={`slot-card slot-border-${slot.status}`}
+                >
+                  <div className="slot-top">
+                    <div className="slot-name-group">
+                      <span className={`status-dot dot-${slot.status}`} />
+                      <span className="slot-label">{slot.label}</span>
+                      {showMarketBadge && (
+                        <span className="market-chip">
+                          {MARKET_LABEL[slot.market]}
                         </span>
                       )}
                     </div>
-
-                    {row.issues.length > 0 && (
-                      <div className="issue-tag-row">
-                        {row.issues.map((issue, idx) => (
-                          <span key={idx} className="issue-chip">
-                            {issue}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-
-            <div className="desktop-table-wrap">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>标的 / 交易日</th>
-                    <th>状态</th>
-                    <th className="col-num">集合竞价价</th>
-                    <th className="col-num">正式开盘</th>
-                    <th className="col-num">参考开盘</th>
-                    <th className="col-num">偏差 (开盘 / 参考)</th>
-                    <th className="col-num">撮合量</th>
-                    <th className="col-num">源事件时间</th>
-                    <th>异常说明</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {callAuctions.map((row) => {
-                    const openDiffTone = diffSeverity(
-                      row.diff_vs_open_pct,
-                      0.1
-                    );
-                    const refDiffTone = diffSeverity(row.diff_vs_ref_pct, 0.1);
-                    return (
-                      <tr key={`${row.trade_date}-${row.symbol}`}>
-                        <td>
-                          <div className="symbol-name">{row.name}</div>
-                          <div className="symbol-code mono num">
-                            {row.symbol} · {row.trade_date}
-                          </div>
-                        </td>
-                        <td>
-                          <span className={`status-badge status-${row.status}`}>
-                            {STATUS_LABEL[row.status]}
-                          </span>
-                        </td>
-                        <td className="col-num num">
-                          {formatPrice(row.indicative_price)}
-                        </td>
-                        <td className="col-num num">
-                          {formatPrice(row.official_open)}
-                        </td>
-                        <td className="col-num num">
-                          {formatPrice(row.ref_open)}
-                        </td>
-                        <td className="col-num num">
-                          <div className="diff-stack">
-                            <span className={`diff-pill diff-${openDiffTone}`}>
-                              {formatSignedPct(row.diff_vs_open_pct)}
-                            </span>
-                            <span className={`diff-pill diff-${refDiffTone}`}>
-                              {formatSignedPct(row.diff_vs_ref_pct)}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="col-num num">
-                          {formatVolume(row.matched_volume)}
-                        </td>
-                        <td className="col-num mono num">
-                          {formatTimeOnly(row.source_event_time)}
-                        </td>
-                        <td>
-                          {row.issues.length > 0 ? (
-                            <div className="issue-tag-row">
-                              {row.issues.map((issue, idx) => (
-                                <span key={idx} className="issue-chip">
-                                  {issue}
-                                </span>
-                              ))}
-                            </div>
-                          ) : (
-                            <span className="table-sub">正常</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                    <span className={`status-text text-${slot.status}`}>
+                      {STATUS_LABEL[slot.status]}
+                    </span>
+                  </div>
+                  <div className="slot-window mono num">{slot.window}</div>
+                  <div className="slot-metrics num">
+                    <div>
+                      <span className="metric-key">可用率</span>
+                      <strong className="metric-val">
+                        {formatPct(slot.availability_pct)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="metric-key">P95</span>
+                      <strong className="metric-val">
+                        {formatLatency(slot.p95_latency_ms)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="metric-key">降级</span>
+                      <strong
+                        className={`metric-val ${slot.degraded_count > 0 ? "text-degraded" : ""}`}
+                      >
+                        {slot.degraded_count}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         )}

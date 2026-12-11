@@ -15,9 +15,28 @@ on:
           - CN
           - HK
           - US
+      probe_type:
+        description: "Probe type (all, quote, call_auction, daily_completeness, daily_timeliness, platform_status)"
+        type: choice
+        default: "all"
+        options:
+          - all
+          - quote
+          - call_auction
+          - daily_completeness
+          - daily_timeliness
+          - platform_status
   schedule:
-    # A-share post-close daily audit at 16:35 CST (08:35 UTC) Mon-Fri
+    # A-share pre-open call auction accuracy at 09:26 CST Mon-Fri
+    - cron: "26 1 * * 1-5"
+    # CN + HK intraday quotes & platform status every 30 min (09:00-15:30 CST Mon-Fri)
+    - cron: "0,30 1-7 * * 1-5"
+    # CN + HK post-close daily completeness & timeliness at 16:35 CST Mon-Fri
     - cron: "35 8 * * 1-5"
+    # US market quotes every 30 min (14:00-21:30 UTC Mon-Fri)
+    - cron: "0,30 14-21 * * 1-5"
+    # US post-close daily completeness & timeliness at 22:30 UTC Mon-Fri
+    - cron: "30 22 * * 1-5"
 
 jobs:
   test:
@@ -46,25 +65,83 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install Python dependencies
-        run: |
-          pip install -r requirements.txt
-          pip install --no-deps -e .
-      - name: Run probe sweep
+      - name: Trigger unattended live probe on Vercel & dispatch Feishu alerts
         env:
-          ARTI_DATA_API_KEY: ${{ secrets.ARTI_DATA_API_KEY }}
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
-          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
-          DASHBOARD_PUBLIC_URL: ${{ secrets.DASHBOARD_PUBLIC_URL }}
+          BASE_URL: ${{ vars.MONITOR_PUBLIC_URL || 'https://artifin-data-monitor.vercel.app' }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE_CRON: ${{ github.event.schedule }}
           INPUT_MARKET: ${{ inputs.market || 'ALL' }}
+          INPUT_PROBE: ${{ inputs.probe_type || 'all' }}
         run: |
-          python -m artifin_monitor check --market "$INPUT_MARKET" --json > probe-report.json
+          set -euo pipefail
+          BASE_URL="${BASE_URL%/}"
+
+          call_probe() {
+            local pt="$1"
+            local mkt="$2"
+            local out="$3"
+            local payload
+            payload=$(printf '{"probe_type":"%s","market":"%s"}' "$pt" "$mkt")
+            echo "Running probe_type=$pt market=$mkt against $BASE_URL ..."
+            curl -fsS -m 55 -X POST "$BASE_URL/api/probes/run" \
+              -H "Content-Type: application/json" \
+              -d "$payload" > "$out"
+            python3 - "$out" "$pt" "$mkt" <<'PY'
+          import json, sys
+          path, pt, mkt = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(path, "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          snap = data.get("snapshot", {})
+          summary = snap.get("summary", {})
+          sent_alerts = [a.get("title") for a in snap.get("alerts", []) if a.get("feishu_sent")]
+          print(json.dumps({
+              "probe_type": pt,
+              "market": mkt,
+              "mode": data.get("mode"),
+              "overall_status": snap.get("overall_status"),
+              "runs_count": data.get("runs_count"),
+              "active_alerts": summary.get("active_alerts"),
+              "degraded_checks": summary.get("degraded_checks"),
+              "failed_checks": summary.get("failed_checks"),
+              "feishu_sent_recent_count": len(sent_alerts),
+          }, ensure_ascii=False))
+          PY
+          }
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            call_probe "$INPUT_PROBE" "$INPUT_MARKET" "probe-report.json"
+          else
+            case "$SCHEDULE_CRON" in
+              "26 1 * * 1-5")
+                call_probe "call_auction" "CN" "probe-report.json"
+                ;;
+              "0,30 1-7 * * 1-5")
+                call_probe "quote" "CN" "probe-cn-quote.json"
+                call_probe "quote" "HK" "probe-hk-quote.json"
+                call_probe "platform_status" "ALL" "probe-report.json"
+                ;;
+              "35 8 * * 1-5")
+                call_probe "daily_timeliness" "CN" "probe-cn-time.json"
+                call_probe "daily_completeness" "CN" "probe-cn-comp.json"
+                call_probe "daily_timeliness" "HK" "probe-hk-time.json"
+                call_probe "daily_completeness" "HK" "probe-report.json"
+                ;;
+              "0,30 14-21 * * 1-5")
+                call_probe "quote" "US" "probe-report.json"
+                ;;
+              "30 22 * * 1-5")
+                call_probe "daily_timeliness" "US" "probe-us-time.json"
+                call_probe "daily_completeness" "US" "probe-report.json"
+                ;;
+              *)
+                call_probe "all" "ALL" "probe-report.json"
+                ;;
+            esac
+          fi
+
       - name: Upload probe report
         uses: actions/upload-artifact@v4
         with:
           name: probe-report
-          path: probe-report.json
+          path: probe-*.json
+          if-no-files-found: ignore

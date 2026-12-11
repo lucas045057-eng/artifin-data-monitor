@@ -262,6 +262,12 @@ function TimelinessSvgChart({
   );
 }
 
+function statusOrder(status: ProbeStatus): number {
+  if (status === "failed") return 0;
+  if (status === "degraded") return 1;
+  return 2;
+}
+
 export function DailyMonitorCard({
   completeness,
   timeliness,
@@ -276,20 +282,37 @@ export function DailyMonitorCard({
   const [selectedPointKey, setSelectedPointKey] = useState<string | null>(null);
 
   const showMarketBadge = selectedMarket === "ALL";
+  const sortedCompleteness = [...completeness].sort(
+    (a, b) => statusOrder(a.status) - statusOrder(b.status)
+  );
 
   const availableChartMarkets: Market[] = [];
+  const latestByMarket = new Map<Market, DailyTimelinessPoint>();
   for (const pt of timeliness) {
     if (!availableChartMarkets.includes(pt.market)) {
       availableChartMarkets.push(pt.market);
     }
+    const prev = latestByMarket.get(pt.market);
+    if (!prev || pt.trade_date >= prev.trade_date) {
+      latestByMarket.set(pt.market, pt);
+    }
   }
+
+  const defaultAllMarket: Market | null =
+    availableChartMarkets.find((m) => latestByMarket.get(m)?.status === "failed") ??
+    availableChartMarkets.find((m) => latestByMarket.get(m)?.status === "degraded") ??
+    availableChartMarkets.find(
+      (m) => latestByMarket.get(m)?.t2_final_minutes !== null
+    ) ??
+    availableChartMarkets[0] ??
+    null;
 
   const activeChartMarket: Market | null =
     selectedMarket !== "ALL"
       ? selectedMarket
       : chartMarketOverride && availableChartMarkets.includes(chartMarketOverride)
         ? chartMarketOverride
-        : (availableChartMarkets[0] ?? null);
+        : defaultAllMarket;
 
   const chartPoints = activeChartMarket
     ? timeliness.filter((pt) => pt.market === activeChartMarket)
@@ -343,11 +366,11 @@ export function DailyMonitorCard({
             <span className="count-badge mono num">{completeness.length}</span>
           </div>
 
-          {completeness.length === 0 ? (
+          {sortedCompleteness.length === 0 ? (
             <div className="empty-box">暂无日线完整度检查数据</div>
           ) : (
             <div className="heatmap-symbol-list">
-              {completeness.map((sym) => {
+              {sortedCompleteness.map((sym) => {
                 const symKey = `${sym.market}-${sym.symbol}`;
                 const activeDate =
                   selectedDayBySymbol[symKey] ?? defaultSelectedDay(sym.days);
@@ -383,6 +406,13 @@ export function DailyMonitorCard({
                         </span>
                       </div>
                     </div>
+
+                    {sym.issues.length > 0 && (
+                      <div className={`inline-error-box inline-error-${sym.status}`}>
+                        <strong>异常诊断：</strong>
+                        {sym.issues.join("；")}
+                      </div>
+                    )}
 
                     <div className="field-stats-row num">
                       <span className="stat-chip">
@@ -485,16 +515,6 @@ export function DailyMonitorCard({
                         </div>
                       </div>
                     )}
-
-                    {sym.issues.length > 0 && (
-                      <div className="issue-tag-row">
-                        {sym.issues.map((issue, idx) => (
-                          <span key={idx} className="issue-chip">
-                            {issue}
-                          </span>
-                        ))}
-                      </div>
-                    )}
                   </article>
                 );
               })}
@@ -502,7 +522,7 @@ export function DailyMonitorCard({
           )}
         </div>
 
-        <div className="timeliness-terminal" aria-label="收盘落库时效遥测">
+        <div id="section-daily-time" className="timeliness-terminal" aria-label="收盘落库时效遥测">
           <div className="timeliness-terminal-head">
             <div className="timeliness-terminal-title-group">
               <div className="terminal-eyebrow mono">

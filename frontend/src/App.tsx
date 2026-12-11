@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchDashboard, runProbes } from "./api";
 import { AlertHistoryCard } from "./components/AlertHistoryCard";
 import { DailyMonitorCard } from "./components/DailyMonitorCard";
+import { DemoOverviewBanner } from "./components/DemoOverviewBanner";
 import { FeishuCardModal } from "./components/FeishuCardModal";
 import { HeaderBar } from "./components/HeaderBar";
 import { PlatformStatusCard } from "./components/PlatformStatusCard";
 import { QuoteMonitorCard } from "./components/QuoteMonitorCard";
-import { SummaryGrid } from "./components/SummaryGrid";
 import {
   STATUS_LABEL,
   formatLatency,
@@ -146,10 +146,6 @@ export function App() {
   const overallStatus = snapshot?.overall_status ?? "ok";
   const isDemo = snapshot?.mode === "demo";
   const showDemoBanner = Boolean(isDemo && snapshot && !demoBannerDismissed);
-  const activeSlaMinutes =
-    snapshot && snapshot.daily_timeliness.length > 0
-      ? snapshot.daily_timeliness[snapshot.daily_timeliness.length - 1]?.sla_minutes ?? 90
-      : 90;
 
   return (
     <div className="app-root">
@@ -299,17 +295,21 @@ export function App() {
           <div
             className={`dashboard-stack ${loadState.refreshing ? "is-refreshing" : ""}`}
           >
-            <SummaryGrid
-              summary={loadState.snapshot.summary}
-              feishuConfigured={loadState.snapshot.feishu_configured}
-              slaMinutes={activeSlaMinutes}
+            <DemoOverviewBanner
+              snapshot={loadState.snapshot}
+              selectedMarket={selectedMarket}
+              onPreviewCard={(title, payload) =>
+                setModalPreview({ title, payload })
+              }
             />
 
-            <div className="editorial-section">
+            <div id="section-quote" className="editorial-section">
               <div className="section-heading">
-                <h2 className="section-heading-title">行情观测</h2>
+                <h2 className="section-heading-title">
+                  01 · 行情接口观测（稳定性 · 盘前竞价 · 分时段）
+                </h2>
                 <p className="section-heading-desc">
-                  跨市场交易时段可用性、参考源比价偏差与 A 股盘前竞价核对。
+                  对照外部腾讯财经核对盘前竞价与盘中最新价偏差，识别静默降级与超时。
                 </p>
               </div>
               <QuoteMonitorCard
@@ -320,11 +320,13 @@ export function App() {
               />
             </div>
 
-            <div className="editorial-section">
+            <div id="section-daily-comp" className="editorial-section">
               <div className="section-heading">
-                <h2 className="section-heading-title">日线归档</h2>
+                <h2 className="section-heading-title">
+                  02 · 日线行情监测（30 天完整性 · 收盘更新时间）
+                </h2>
                 <p className="section-heading-desc">
-                  过去 30 天日线字段完整性矩阵，以及收盘后 T1 / T2 落库时效遥测。
+                  核查近 30 个交易日开盘/收盘/PE 缺失，以及收盘后 T1/T2 落库耗时。
                 </p>
               </div>
               <DailyMonitorCard
@@ -334,31 +336,41 @@ export function App() {
               />
             </div>
 
-            <div className="editorial-section">
+            <div id="section-alerts" className="editorial-section">
               <div className="section-heading">
-                <h2 className="section-heading-title">平台与告警</h2>
+                <h2 className="section-heading-title">
+                  03 · 飞书异常告警与推送记录
+                </h2>
                 <p className="section-heading-desc">
-                  实时 /healthz 探针、数据表质量门禁与飞书交互卡片告警记录。
+                  后台按交易时段自动触发巡检并推送飞书交互卡片，支持本地预览与一键验证。
                 </p>
               </div>
-              <div className="bottom-grid">
-                <PlatformStatusCard
-                  healthzOk={loadState.snapshot.healthz_ok}
-                  healthzLatencyMs={loadState.snapshot.healthz_latency_ms}
-                  healthzCheckedAt={loadState.snapshot.healthz_checked_at}
-                  feishuConfigured={loadState.snapshot.feishu_configured}
-                  datasets={loadState.snapshot.platform_datasets}
-                />
+              <AlertHistoryCard
+                alerts={loadState.snapshot.alerts}
+                activeAlerts={loadState.snapshot.summary.active_alerts}
+                feishuConfigured={loadState.snapshot.feishu_configured}
+                onPreviewCard={(title, payload) =>
+                  setModalPreview({ title, payload })
+                }
+              />
+            </div>
 
-                <AlertHistoryCard
-                  alerts={loadState.snapshot.alerts}
-                  activeAlerts={loadState.snapshot.summary.active_alerts}
-                  feishuConfigured={loadState.snapshot.feishu_configured}
-                  onPreviewCard={(title, payload) =>
-                    setModalPreview({ title, payload })
-                  }
-                />
+            <div id="section-platform" className="editorial-section">
+              <div className="section-heading">
+                <h2 className="section-heading-title">
+                  04 · 平台健康与底层数据集状态
+                </h2>
+                <p className="section-heading-desc">
+                  实时 /healthz 探针与后台 40+ 数据表同步状态（默认优先展示异常表）。
+                </p>
               </div>
+              <PlatformStatusCard
+                healthzOk={loadState.snapshot.healthz_ok}
+                healthzLatencyMs={loadState.snapshot.healthz_latency_ms}
+                healthzCheckedAt={loadState.snapshot.healthz_checked_at}
+                feishuConfigured={loadState.snapshot.feishu_configured}
+                datasets={loadState.snapshot.platform_datasets}
+              />
             </div>
           </div>
         )}

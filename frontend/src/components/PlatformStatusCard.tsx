@@ -6,7 +6,7 @@ import {
   formatLatency,
   formatTimestamp,
 } from "../format";
-import type { PlatformDatasetStatus } from "../types";
+import type { PlatformDatasetStatus, ProbeStatus } from "../types";
 
 interface PlatformStatusCardProps {
   healthzOk: boolean;
@@ -14,6 +14,12 @@ interface PlatformStatusCardProps {
   healthzCheckedAt: string | null;
   feishuConfigured: boolean;
   datasets: PlatformDatasetStatus[];
+}
+
+function statusOrder(status: ProbeStatus): number {
+  if (status === "failed") return 0;
+  if (status === "degraded") return 1;
+  return 2;
 }
 
 export function PlatformStatusCard({
@@ -30,6 +36,16 @@ export function PlatformStatusCard({
     string,
     unknown
   > | null>(null);
+  const [showAllDatasets, setShowAllDatasets] = useState(false);
+
+  const sortedDatasets = [...datasets].sort(
+    (a, b) => statusOrder(a.status) - statusOrder(b.status)
+  );
+  const abnormalDatasets = sortedDatasets.filter((d) => d.status !== "ok");
+  const visibleDatasets =
+    showAllDatasets || abnormalDatasets.length === 0
+      ? sortedDatasets
+      : abnormalDatasets;
 
   async function handleToggleConfig() {
     const nextOpen = !configOpen;
@@ -61,14 +77,27 @@ export function PlatformStatusCard({
             实时 /healthz 探针状态与核心数据表质量门禁
           </p>
         </div>
-        <button
-          type="button"
-          className="filter-pill"
-          aria-expanded={configOpen}
-          onClick={handleToggleConfig}
-        >
-          {configOpen ? "收起运行配置" : "运行配置"}
-        </button>
+        <div className="panel-header-right">
+          {abnormalDatasets.length > 0 && datasets.length > abnormalDatasets.length && (
+            <button
+              type="button"
+              className={`filter-pill ${!showAllDatasets ? "is-active" : ""}`}
+              onClick={() => setShowAllDatasets((prev) => !prev)}
+            >
+              {showAllDatasets
+                ? `仅看异常 (${abnormalDatasets.length})`
+                : `展开全部 (${datasets.length})`}
+            </button>
+          )}
+          <button
+            type="button"
+            className="filter-pill"
+            aria-expanded={configOpen}
+            onClick={handleToggleConfig}
+          >
+            {configOpen ? "收起运行配置" : "运行配置"}
+          </button>
+        </div>
       </div>
 
       <div className="panel-body">
@@ -112,12 +141,12 @@ export function PlatformStatusCard({
           </div>
         )}
 
-        {datasets.length === 0 ? (
+        {visibleDatasets.length === 0 ? (
           <div className="empty-box">暂无平台数据集同步状态</div>
         ) : (
           <>
             <div className="mobile-card-list">
-              {datasets.map((ds) => (
+              {visibleDatasets.map((ds) => (
                 <article
                   key={ds.dataset}
                   className={`item-card item-border-${ds.status}`}
@@ -178,7 +207,7 @@ export function PlatformStatusCard({
                   </tr>
                 </thead>
                 <tbody>
-                  {datasets.map((ds) => (
+                  {visibleDatasets.map((ds) => (
                     <tr key={ds.dataset}>
                       <td className="dataset-name mono num">{ds.dataset}</td>
                       <td>
